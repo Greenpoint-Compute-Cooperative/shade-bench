@@ -1,0 +1,4 @@
+*.csv
+*.log
+report.html
+__pycache__/
