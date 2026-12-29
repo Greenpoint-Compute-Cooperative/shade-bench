@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 from typing import Any, Dict, Optional
@@ -51,9 +52,48 @@ def source_provenance(package_dir: pathlib.Path = PACKAGE_DIR) -> Dict[str, Any]
     }
 
 
+_PATH_CHARS = r"[^\s\"'<>,;:()=/]"
+# Network URLs match first and are kept; anything else containing a home directory is a local path.
+_LOCAL_PATH_RE = re.compile(
+    r"(?P<url>\b(?!file:)[A-Za-z][A-Za-z0-9+.\-]*://[^\s\"'<>,;()]+)"
+    r"|(?:file://)?" + _PATH_CHARS + r"*(?:/" + _PATH_CHARS + r"+)*?"
+    r"/(?P<root>home|Users|root)/(?P<rest>[^\s\"'<>,;:()]*)"
+)
+
+
+def _local_path_name(m: "re.Match[str]") -> str:
+    if m.group("url"):
+        return m.group(0)
+    parts = [p for p in m.group("rest").split("/") if p]
+    # A bare home directory would otherwise reduce to the user name.
+    if not parts or (len(parts) == 1 and m.group("root") != "root"):
+        return "~"
+    return parts[-1]
+
+
+def strip_local_paths(value: Any) -> Any:
+    """Recursively reduce local home/user paths to their basename for public JSON artifacts.
+
+    Network URLs are kept as they are, even when their path has a `home` segment.
+    """
+    if isinstance(value, dict):
+        return {strip_local_paths(k): strip_local_paths(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [strip_local_paths(v) for v in value]
+    if isinstance(value, pathlib.PurePath):
+        value = str(value)
+    if isinstance(value, str):
+        return _LOCAL_PATH_RE.sub(_local_path_name, value)
+    return value
+
+
 def binary_provenance(name: str) -> Dict[str, Optional[str]]:
+    """Return executable basename and SHA-256 digest without leaking local absolute paths."""
     path = shutil.which(name)
+    if not path and os.path.sep in name and os.path.exists(name):
+        path = name
+    base = os.path.basename(path or name) or None
     try:
-        return {"path": path, "sha256": sha256_file(pathlib.Path(path)) if path else None}
+        return {"name": base, "sha256": sha256_file(pathlib.Path(path)) if path else None}
     except OSError:
-        return {"path": path, "sha256": None}
+        return {"name": base, "sha256": None}

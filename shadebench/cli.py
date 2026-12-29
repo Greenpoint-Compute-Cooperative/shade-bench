@@ -15,7 +15,7 @@ from . import core as _core
 from .core import utc_run_stamp
 from .report import generate_report
 from .sink import serve_forever
-from .suites.dataplane import DEFAULT_WORKLOADS, run_dataplane
+from .suites.dataplane import DEFAULT_WORKLOADS, ROUTING_MODES, resolve_routing, run_dataplane
 from .suites.doctor import run_doctor
 from .suites.phases import run_phases
 from .suites.providers import run_providers
@@ -51,14 +51,18 @@ def build_parser() -> argparse.ArgumentParser:
     # dataplane
     sp_dp = sub.add_parser("dataplane", help="Suite 3: fleet latency, throughput, uploads, and fan-out")
     sp_dp.add_argument("--target", required=True, help="Neutral sink base URL (e.g. https://sink.example.com)")
-    sp_dp.add_argument("--mode", choices=("quick", "full"), default="quick", help="quick=5 random nodes, full=all canopy nodes")
-    sp_dp.add_argument("--nodes", type=int, help="Override number of sampled nodes in quick mode")
-    sp_dp.add_argument("--onion", help="Pin one or more comma-separated node .onion addresses")
+    sp_dp.add_argument("--mode", choices=("quick", "full"), default="quick", help="With --routing pinned: quick=sample --nodes exits (default 5), full=all canopy exits")
+    sp_dp.add_argument("--routing", choices=ROUTING_MODES, help="canopy=use full signed canopy with automatic failover (default without --onion); pinned=pin one exit per block with no failover (default with --onion)")
+    sp_dp.add_argument("--blocks", type=int, help="Number of independent blocks in canopy mode (default: 5 with shadenet arm, 1 otherwise)")
+    sp_dp.add_argument("--nodes", type=int, help="Override number of sampled exits in pinned quick mode (or blocks in canopy mode)")
+    sp_dp.add_argument("--onion", help="Pin one or more comma-separated node .onion addresses (implies --routing pinned)")
     sp_dp.add_argument("--arms", default="direct,tor,shadenet", help="Comma-separated arms (direct,tor,shadenet)")
     sp_dp.add_argument("--workloads", help=f"Comma-separated subset of: {','.join(DEFAULT_WORKLOADS.keys())}")
     sp_dp.add_argument("--config", help="Optional JSON file overriding workload sizes/repeats/timeouts")
-    sp_dp.add_argument("--seed", type=int, default=42, help="Deterministic random seed for node sampling")
-    sp_dp.add_argument("--warm-state", action="store_true", help="Persist Arti state across node blocks instead of fresh state")
+    sp_dp.add_argument("--seed", type=int, default=42, help="Deterministic random seed for node sampling and --shuffle-workloads")
+    sp_dp.add_argument("--shuffle-workloads", action="store_true", help="Deterministically shuffle workload order per block using (seed, block) to avoid fixed RLN session-book boundary bias")
+    sp_dp.add_argument("--warm-state", action="store_true", help="Persist temporary Arti/cache state across blocks within this run instead of fresh state per block (the first block is still cold)")
+    sp_dp.add_argument("--warm-state-dir", help="Persistent Arti/cache directory reused across runs; cold until a bootstrap has succeeded in it, see prime-warm (RLN slot state remains pinned to the canonical slot directory)")
     sp_dp.add_argument("--shadenet-bin", help="Override shadenet binary path")
     sp_dp.add_argument("--ready-timeout", type=float, default=300.0, help="Client ready timeout in seconds")
     sp_dp.add_argument("--pace", type=float, default=0.0, help="Per-round pause in seconds between workload rounds (default: 0.0)")
@@ -67,6 +71,19 @@ def build_parser() -> argparse.ArgumentParser:
     sp_dp.add_argument("--allowed-binary-sha256", action="append", default=[], help="Allowlist SHA-256 hex digest of approved shadenet binary (repeatable)")
     sp_dp.add_argument("--out", help="Output run directory (default: runs/<timestamp>_dataplane)")
     sp_dp.add_argument("--quiet", action="store_true", help="Suppress per-attempt progress lines")
+
+    # prime-warm
+    sp_pw = sub.add_parser(
+        "prime-warm",
+        help="Bootstrap Arti once into a --warm-state-dir so the next dataplane run starts warm (no requests, no RLN slots spent)",
+        allow_abbrev=False,
+    )
+    sp_pw.add_argument("--warm-state-dir", required=True, help="Persistent Arti/cache directory to prime")
+    sp_pw.add_argument("--shadenet-bin", help="Override shadenet binary path")
+    sp_pw.add_argument("--ready-timeout", type=float, default=300.0, help="Client ready timeout in seconds")
+    sp_pw.add_argument("--slot-key", required=True, help="Public identity commitment (decimal); the slot lease applies although nothing is spent")
+    sp_pw.add_argument("--allow-first-use", action="store_true", help="Allow starting with no existing RLN slot cursor (brand-new never-used identity only)")
+    sp_pw.add_argument("--allowed-binary-sha256", action="append", default=[], help="Allowlist SHA-256 hex digest of approved shadenet binary (repeatable)")
 
     # phases
     sp_ph = sub.add_parser("phases", help="Suite 2: compare Direct, Tor, plain onion, and ShadeNet arms with paired timing")
@@ -147,6 +164,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "dataplane":
         if args.pace < 0:
             parser.error("--pace must be >= 0")
+        try:
+            resolve_routing(args.routing, args.onion, args.mode, args.nodes, args.blocks)
+        except ValueError as exc:
+            parser.error(str(exc))
         run_dir = pathlib.Path(args.out) if args.out else _default_run_dir("dataplane")
         arms = [a.strip() for a in args.arms.split(",") if a.strip()]
         sel_wls = [w.strip() for w in args.workloads.split(",") if w.strip()] if args.workloads else None
@@ -164,6 +185,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             seed=args.seed,
             shadenet_bin=args.shadenet_bin,
             warm_state=args.warm_state,
+            warm_state_dir=pathlib.Path(args.warm_state_dir) if args.warm_state_dir else None,
+            routing=args.routing,
+            blocks=args.blocks,
+            shuffle_workloads=args.shuffle_workloads,
             workloads_override=wl_override,
             selected_workloads=sel_wls,
             ready_timeout_s=args.ready_timeout,
@@ -183,6 +208,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 return 2
             raise
         generate_report(run_dir, write_files=True, print_terminal=not args.quiet)
+        return 0
+
+    if args.command == "prime-warm":
+        info = _core.prime_warm_state(
+            pathlib.Path(args.warm_state_dir),
+            shadenet_bin=args.shadenet_bin,
+            ready_timeout_s=args.ready_timeout,
+            slot_key=args.slot_key,
+            allow_first_use=args.allow_first_use,
+            allowed_binary_sha256=list(args.allowed_binary_sha256) or None,
+        )
+        print(json.dumps(info, indent=2))
         return 0
 
     if args.command == "phases":

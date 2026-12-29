@@ -1,4 +1,4 @@
-"""Suite 5: providers — exit IP classes, direct vs tunneled speed, stability, and site access.
+"""Suite 5: providers. Exit IP classes, direct vs tunneled speed, stability, and site access.
 
 Imports a fleet pane snapshot (`pane.json`) and writes a public, strictly whitelisted
 and anonymized snapshot using private non-reversible labels.
@@ -9,7 +9,7 @@ Hard confidentiality and methodology invariants:
 - Private non-reversible labels: supports a persistent private label map (stored outside
   the public run directory with 0600 permissions) and/or a private HMAC salt (via
   `--label-salt-file` or `SHADEBENCH_LABEL_SALT`). Newly seen providers without a salt
-  are shuffled with `secrets.SystemRandom()` — never sorted by unsalted SHA-256 of IDs.
+  are shuffled with `secrets.SystemRandom()`, never sorted by unsalted SHA-256 of IDs.
 - Whitelist-only public exports: when `anonymize=True`, free-text operational prose
   (`our_status`, arbitrary `basis`/`method` notes, raw ISP/ASN names, exact cities,
   URLs, aliases, hostnames, IPs) is excluded or mapped strictly through canonical enums.
@@ -47,6 +47,7 @@ from typing import Any, Dict, List, Optional, Pattern, Sequence, Set, Tuple
 from urllib.parse import urlsplit
 
 from ..core import RunWriter, utc_now_iso
+from ..provenance import strip_local_paths
 
 CONFOUNDED_SITE_KEYS = frozenset({"reddit_deep_link", "google_repeated_query"})
 
@@ -1529,13 +1530,16 @@ def run_providers(
                 "export_policy": snapshot["export_policy"],
                 "label_mode": snapshot["label_mode"],
                 "measured_only": measured_only,
+                "from_pane": (
+                    from_pane.name if not anonymize or from_pane.name == "pane.json" else None
+                ),
                 "source_snapshot_at": snapshot["source_snapshot_at"],
                 "provider_count": snapshot["provider_count"],
                 "measured_provider_count": snapshot["measured_provider_count"],
             }
         )
         (run_dir / "providers.json").write_text(
-            json.dumps(snapshot, indent=2) + "\n", encoding="utf-8"
+            json.dumps(strip_local_paths(snapshot), indent=2) + "\n", encoding="utf-8"
         )
         if label_map_path is not None:
             merged = dict(existing_map or {})

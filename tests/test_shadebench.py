@@ -319,11 +319,13 @@ class TestEndToEndLocalSink(unittest.TestCase):
         self.assertAlmostEqual(sc["paired_deltas_ms"]["tor_over_direct_ms"]["diff_ms"]["p50"], 350.0, places=3)
         self.assertAlmostEqual(sc["paired_deltas_ms"]["plain_onion_over_tor_ms"]["diff_ms"]["p50"], 700.0, places=3)
 
-        # 2) Matched Tor impl, matched verified exit_ip, parallel schedule, verified ticket_spend, n=20 -> supported
+        # 2) Matched Tor impl, matched verified exit_ip, known equal tor_state_mode, parallel schedule, verified ticket_spend, n=20 -> supported
         isolated_events = []
         for rep in range(1, 21):
-            isolated_events.append({"arm": "plain_onion", "block": 1, "repeat": rep, "call_index": 0, "schedule": "parallel", "tor_impl": "arti-6hop-onion", "exit_ip": "198.51.100.7", "outcome": "OK", "reuse_mode": "new_connection", "admission_mode": "not_applicable", "timing_correlation": "verified", "curl": {"total_s": 1.10, "ttfb_s": 1.00, "tls_s": 0.80}})
-            isolated_events.append({"arm": "shadenet", "block": 1, "repeat": rep, "call_index": 0, "schedule": "parallel", "tor_impl": "arti-6hop-onion", "exit_ip": "198.51.100.7", "outcome": "OK", "reuse_mode": "new_connection", "admission_mode": "ticket_spend", "timing_correlation": "verified", "curl": {"total_s": 1.35, "ttfb_s": 1.25, "tls_s": 1.00}})
+            isolated_events.append({"arm": "plain_onion", "block": 1, "repeat": rep, "call_index": 0, "schedule": "parallel", "tor_impl": "arti-6hop-onion", "tor_state_mode": "warm", "exit_ip": "198.51.100.7", "outcome": "OK", "reuse_mode": "new_connection", "admission_mode": "not_applicable", "timing_correlation": "verified", "curl": {"total_s": 1.10, "ttfb_s": 1.00, "tls_s": 0.80}})
+            isolated_events.append({"arm": "shadenet", "block": 1, "repeat": rep, "call_index": 0, "schedule": "parallel", "tor_impl": "arti-6hop-onion", "tor_state_mode": "warm", "exit_ip": "198.51.100.7", "outcome": "OK", "reuse_mode": "new_connection", "admission_mode": "ticket_spend", "timing_correlation": "verified", "curl": {"total_s": 1.35, "ttfb_s": 1.25, "tls_s": 1.00}})
+        si_unverified_state = summarize_phases({"arms": ["plain_onion", "shadenet"]}, [{k: v for k, v in e.items() if k != "tor_state_mode"} for e in isolated_events])
+        self.assertFalse(si_unverified_state["protocol_isolation"]["supported"])
         si_small = summarize_phases({"arms": ["plain_onion", "shadenet"]}, isolated_events[:2])
         self.assertFalse(si_small["protocol_isolation"]["supported"])
         si = summarize_phases({"arms": ["plain_onion", "shadenet"]}, isolated_events)

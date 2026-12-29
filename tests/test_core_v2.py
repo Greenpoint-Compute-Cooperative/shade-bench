@@ -426,7 +426,9 @@ if mode == "exit":
 d = pathlib.Path(os.environ["SHADENET_SLOT_STATE_DIR"])
 if mode == "stray":
     d = pathlib.Path(os.environ["XDG_STATE_HOME"], "shade-tree", "rln-slots"); d.mkdir(parents=True)
-nxt = 0 if mode == "rewind" else 4
+if os.environ.get("FAKE_ARTI"):
+    print(json.dumps(dict(fields=dict(message="embedded Arti bootstrap complete"))), flush=True)
+nxt = dict(rewind=0, idle=3).get(mode, 4)
 name = "777.json" if mode == "other-key" else "12345.json"
 (d / name).write_text(json.dumps(dict(version=1, epoch=7, nextSlot=nxt)))
 statuses = json.loads(os.environ.get("FAKE_STATUS", '[{{"state":"ready","torReady":true}}]'))
@@ -689,6 +691,82 @@ class SlotSafety(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(c.log_path.stat().st_mode), 0o600)
         self.assertTrue(c.log_path.read_text().startswith("old"))
 
+    def test_warm_state_dir_isolation_and_stray_slot_guard(self):
+        import shutil
+        warm_dir = self.root / "persistent-arti-cache"
+        c = self.client(warm_state_dir=warm_dir)
+        _, state_dir = c.start()
+        self.assertEqual(state_dir, warm_dir.resolve())
+        self.assertTrue(warm_dir.exists())
+        c.stop()
+        # Persistent warm_state_dir is kept across runs while canonical slots stay pinned and advance
+        self.assertTrue(warm_dir.exists())
+        self.assertEqual(slot_state.read_cursors(self.slots)[f"{KEY}.json"], Cursor(7, 4))
+
+        # Tor state and cache are separate directories, both private
+        for name in ("state", "cache"):
+            self.assertEqual(stat.S_IMODE((warm_dir / name).stat().st_mode), 0o700)
+
+        # A pre-existing stray cursor is refused in the current layout and in the pre-split one
+        for base in (warm_dir, warm_dir / "state"):
+            self.write(1, directory=base / "shade-tree/rln-slots")
+            c_bad = self.client(warm_state_dir=warm_dir)
+            with self.assertRaisesRegex(SlotStateError, "slot cursors also exist"):
+                c_bad.start()
+            shutil.rmtree(base / "shade-tree")
+            SlotLease.failure = None
+
+        # Client writing a stray cursor into warm_state_dir triggers SlotStateError on stop and keeps it
+        c_stray = self.client(mode="stray", warm_state_dir=warm_dir)
+        c_stray.start()
+        with self.assertRaisesRegex(SlotStateError, "outside the lease"):
+            c_stray.stop()
+        self.assertTrue((warm_dir / "state/shade-tree/rln-slots").exists())
+
+    def test_arti_marker_needs_a_logged_bootstrap(self):
+        warm = self.root / "warm"
+        self.assertFalse(core.arti_state_preexisting(None))
+        self.assertFalse(core.arti_state_preexisting(warm))
+        # Ready, but no bootstrap was logged: the used directory still counts as cold.
+        c = self.client(warm_state_dir=warm)
+        c.start()
+        c.stop()
+        self.assertTrue((warm / "state").is_dir())
+        self.assertFalse(core.arti_state_preexisting(warm))
+        c = self.client(warm_state_dir=warm, env={"FAKE_ARTI": "1"})
+        c.start()
+        c.stop()
+        self.assertTrue(core.arti_state_preexisting(warm))
+        marker = core.arti_marker_path(warm)
+        self.assertEqual(marker, warm / "state/.arti_bootstrapped_ok")
+        self.assertEqual(json.loads(marker.read_text())["binary_sha256"],
+                         core.sha256_file(self.root / "shadenet-fake"))
+        # A linked marker proves nothing about this directory.
+        marker.rename(self.root / "elsewhere")
+        marker.symlink_to(self.root / "elsewhere")
+        self.assertFalse(core.arti_state_preexisting(warm))
+
+    def prime(self, mode, env=None, **kw):
+        self.client(mode, env=env)  # writes the fake binary and sets the environment
+        return core.prime_warm_state(self.root / "warm", shadenet_bin=str(self.root / "shadenet-fake"),
+                                     slot_key=KEY, skip_epoch_wait=True, **kw)
+
+    def test_prime_warm_state_marks_the_directory_without_spending(self):
+        info = self.prime("idle", {"FAKE_ARTI": "1"}, ready_timeout_s=10)
+        self.assertFalse(info["tor_state_preexisting"])
+        self.assertTrue(core.arti_state_preexisting(self.root / "warm"))
+        self.assertEqual(slot_state.read_cursors(self.slots)[f"{KEY}.json"], Cursor(7, 3))
+        self.assertTrue(self.prime("idle", {"FAKE_ARTI": "1"}, ready_timeout_s=10)["tor_state_preexisting"])
+
+    def test_prime_warm_state_fails_without_a_bootstrap(self):
+        with self.assertRaisesRegex(RuntimeError, "not primed"):
+            self.prime("idle", ready_timeout_s=1)
+        self.assertFalse(core.arti_state_preexisting(self.root / "warm"))
+
+    def test_prime_warm_state_rejects_a_spent_slot(self):
+        with self.assertRaises(SlotStateError):
+            self.prime("", {"FAKE_ARTI": "1"}, ready_timeout_s=10)
+
     def test_launch_gates(self):
         self.refuse_start(self.client(env={"FAKE_VERSION": "shadenet 0.7.1"}), "older than 0.7.2")
         self.refuse_start(self.client(env={"FAKE_VERSION": "?"}), "cannot tell")
@@ -827,7 +905,7 @@ class SlotSafety(unittest.TestCase):
         self.addCleanup(core.shutil.rmtree, state_dir, True)
         with self.assertRaisesRegex(SlotStateError, "outside the lease"):
             c.stop()
-        self.assertTrue((state_dir / "shade-tree/rln-slots" / f"{KEY}.json").exists())
+        self.assertTrue((state_dir / "state/shade-tree/rln-slots" / f"{KEY}.json").exists())
 
     def test_client_started_during_launch_is_refused(self):
         c = self.client()
@@ -884,6 +962,77 @@ class SinkCompat(unittest.TestCase):
         self.assertEqual((m["curl_exit"], m["size_upload"]), (0, 100_000))
         self.assertEqual(json.loads(body)["bytes_received"], 100_000)
         self.assertEqual(core.fetch_exit_ip(base, "direct"), "127.0.0.1")
+
+    def test_zero_home_paths_in_provenance_meta_and_summary(self):
+        from shadebench.provenance import binary_provenance, strip_local_paths
+        from shadebench.report import generate_report
+        from shadebench.suites.providers import run_providers
+
+        # Built at run time: the hygiene gate rejects literal home paths in the source tree.
+        home = "/" + "home/"
+        for raw, want in [
+            ("/" + "Users/al/bin/tor", "tor"), ("/" + "root/x/y.log", "y.log"),
+            ("file://" + home + "al/f.txt", "f.txt"), ("/mnt" + home + "al/f.txt", "f.txt"),
+            ("--bin=" + home + "al/shadenet", "--bin=shadenet"), ("config:" + home + "al/c.toml", "config:c.toml"),
+            (home + "al", "~"), (home + "al/", "~"),
+            ("https://a.example/x," + home + "al/b", "https://a.example/x,b"),
+            ("/usr/bin/curl", "/usr/bin/curl"),
+        ]:
+            self.assertEqual(strip_local_paths(raw), want, raw)
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_bin = pathlib.Path(td) / "shadenet"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n")
+            fake_bin.chmod(0o755)
+            prov = binary_provenance(str(fake_bin))
+            self.assertEqual(set(prov), {"name", "sha256"})
+            self.assertEqual(prov["name"], "shadenet")
+            self.assertIsNotNone(prov["sha256"])
+
+            # strip_local_paths reduces home paths but preserves URL paths
+            cleaned = strip_local_paths({
+                "local": home + "alice/.local/bin/shadenet",
+                "url": "https://sink.example" + home + "bytes/10000",
+                "nested": ["err at " + home + "alice/work/file.py"],
+            })
+            self.assertEqual(cleaned["local"], "shadenet")
+            self.assertEqual(cleaned["url"], "https://sink.example" + home + "bytes/10000")
+            self.assertEqual(cleaned["nested"], ["err at file.py"])
+
+            # RunWriter meta.json and summary.json contain zero home paths
+            run_dir = pathlib.Path(td) / "run_clean"
+            w = core.RunWriter(run_dir)
+            w.write_meta({
+                "suite": "dataplane",
+                "arms": ["direct"],
+                "shadenet_bin": home + "alice/.cargo/bin/shadenet",
+                "note": "loaded " + home + "alice/config.json",
+            })
+            w.write_event({
+                "block": 1, "arm": "direct", "workload": "fresh_10k", "scored": True,
+                "repeat": 1, "call_index": 0, "outcome": "OK",
+                "curl": {"total_s": 0.1, "ttfb_s": 0.05, "http_code": 200, "num_connects": 1},
+                "error": "",
+            })
+            w.close()
+            meta_txt = (run_dir / "meta.json").read_text(encoding="utf-8")
+            self.assertNotIn(home, meta_txt)
+            meta_doc = json.loads(meta_txt)
+            self.assertEqual(meta_doc["shadenet_bin"], "shadenet")
+            self.assertEqual(meta_doc["binaries"]["curl"]["name"], "curl")
+            generate_report(run_dir, write_files=True, print_terminal=False)
+            self.assertNotIn(home, (run_dir / "summary.json").read_text(encoding="utf-8"))
+
+            # Providers meta.json stores basename only for from_pane and zero home paths
+            pane_path = pathlib.Path(td) / "pane.json"
+            pane_path.write_text(json.dumps({"generated_at": "2026-12-29T00:00:00Z", "providers": [], "nodes": []}))
+            prov_run = pathlib.Path(td) / "run_prov"
+            run_providers(run_dir=prov_run, from_pane=pane_path, anonymize=True, ephemeral_labels=True, quiet=True)
+            prov_meta = json.loads((prov_run / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(prov_meta["from_pane"], "pane.json")
+            self.assertNotIn(home, (prov_run / "meta.json").read_text(encoding="utf-8"))
+            generate_report(prov_run, write_files=True, print_terminal=False)
+            self.assertNotIn(home, (prov_run / "summary.json").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@ from contextlib import ExitStack
 from typing import Optional, Sequence
 
 from ..core import RunWriter, ShadeNetClient, TorManager, run_curl_single
-from .dataplane import ARM_TOR_IMPL, _configure, _run_block
+from .dataplane import _configure, _record_arm_info, _run_block, schedule_meta
 
 
 def run_phases(
@@ -36,18 +36,33 @@ def run_phases(
     with ExitStack() as stack:
         writer = RunWriter(run_dir)
         stack.callback(writer.close)
-        context = dict(suite='phases', block=1, node_onion=onion or 'local')
-        writer.write_meta(dict(context, arms=arms, pace_s=pace_s, target=target, repeats=repeats,
-                               payload_bytes=payload_bytes, plain_onion_configured=bool(plain_onion_proxy),
-                               shadenet_bin=shadenet_bin,
-                               tor_impl_by_arm={a: ARM_TOR_IMPL[a] for a in arms}))
+        context = dict(
+            suite='phases',
+            block=1,
+            node_onion=onion or 'local',
+            routing_mode='pinned' if onion else 'not_applicable',
+        )
+        spec = dict(bytes=payload_bytes, repeats=repeats, timeout_s=timeout_s)
+        meta = dict(
+            context,
+            workloads={'phase_probe': spec},
+            **schedule_meta(1, arms, {'phase_probe': spec}),
+            arms=arms,
+            pace_s=pace_s,
+            target=target,
+            repeats=repeats,
+            payload_bytes=payload_bytes,
+            plain_onion_configured=bool(plain_onion_proxy),
+            shadenet_bin=shadenet_bin,
+        )
+        writer.write_meta(meta)
         with ExitStack() as resources:
             configs, cursor = _configure(resources, writer, context, arms, shadenet_bin,
                                          ready_timeout_s, plain=plain_onion_proxy,
                                          client_cls=ShadeNetClient, tor_cls=TorManager,
                                          slot_key=slot_key, allow_first_use=allow_first_use,
                                          allowed_binary_sha256=allowed_binary_sha256)
-            spec = dict(bytes=payload_bytes, repeats=repeats, timeout_s=timeout_s)
+            _record_arm_info(writer, meta, cursor)
             _run_block(writer, context, configs, cursor, target, {'phase_probe': spec},
                        {}, quiet, run_curl_single, pace_s)
     return run_dir

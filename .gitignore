@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 runs/
+.verify/
 results.csv
 report.html
 *.egg-info/

@@ -36,13 +36,14 @@ from .curlrun import (  # noqa: F401  (re-exported for existing callers)
     run_curl_keepalive_series,
     run_curl_single,
 )
-from .provenance import binary_provenance, sha256_file, source_provenance
+from .provenance import binary_provenance, sha256_file, source_provenance, strip_local_paths
 from .slot_state import (
     SlotLease,
     SlotStateError,
     check_client_config,
     check_client_version,
     check_extra_args,
+    read_cursors,
 )
 
 
@@ -657,6 +658,81 @@ def fetch_exit_ip(
 # Tor & ShadeNet process managers
 # ---------------------------------------------------------------------------
 
+def verified_shadenet_tor_impl(version: Optional[str], arti_bootstrapped: bool = False) -> str:
+    """Return `arti` when Arti bootstrap was observed or the binary is Rust shadenet (>= 0.7.2)."""
+    if arti_bootstrapped:
+        return "arti"
+    if isinstance(version, str) and version.strip().startswith("shadenet "):
+        try:
+            check_client_version(version)
+            return "arti"
+        except SlotStateError:
+            pass
+    return "unknown"
+
+
+def verified_tor_impl(version: Optional[str], launched: bool) -> str:
+    """Return `c_tor` when local `tor` was launched or TOR_IMPL=c_tor with a `Tor ` version string."""
+    declared = os.environ.get("TOR_IMPL", "").strip() == "c_tor"
+    if (launched or declared) and isinstance(version, str) and version.startswith("Tor "):
+        return "c_tor"
+    return "unknown"
+
+
+def tor_impl_source(tor_impl: str, launched: bool) -> str:
+    """How `verified_tor_impl` knew: a daemon we launched, or only the operator's TOR_IMPL."""
+    if tor_impl == "unknown":
+        return "unknown"
+    return "verified" if launched else "operator_declared"
+
+
+def external_tor_state() -> Tuple[str, str]:
+    """(tor_state_mode, tor_state_source) of an external TOR_SOCKS daemon.
+
+    Its state cannot be observed from here, so it is only what the operator declares.
+    """
+    declared = os.environ.get("TOR_STATE_MODE", "").strip()
+    if declared in ("warm", "cold"):
+        return declared, "operator_declared"
+    return "unknown", "unknown"
+
+
+ARTI_MARKER_NAME = ".arti_bootstrapped_ok"
+
+
+def arti_marker_path(root: pathlib.Path) -> pathlib.Path:
+    return pathlib.Path(root) / "state" / ARTI_MARKER_NAME
+
+
+def arti_state_preexisting(root: Optional[pathlib.Path]) -> bool:
+    """True only if an earlier launch on this warm root was seen to finish its Arti bootstrap.
+
+    An empty directory, or one left behind by a failed bootstrap, has no marker and is cold.
+    """
+    if root is None:
+        return False
+    marker = arti_marker_path(root)
+    return marker.is_file() and not marker.is_symlink()
+
+
+def write_arti_marker(root: pathlib.Path, binary_sha256: Optional[str]) -> pathlib.Path:
+    marker = arti_marker_path(root)
+    tmp = marker.with_name(marker.name + ".tmp")
+    tmp.write_text(
+        json.dumps({"timestamp": utc_now_iso(), "binary_sha256": binary_sha256}) + "\n", encoding="utf-8"
+    )
+    tmp.chmod(0o600)
+    tmp.replace(marker)
+    return marker
+
+
+def stray_slot_dirs(root: pathlib.Path) -> List[pathlib.Path]:
+    """RLN slot directories inside benchmark state. The first path is the pre-split layout."""
+    root = pathlib.Path(root)
+    candidates = [base / "shade-tree" / "rln-slots" for base in (root, root / "state")]
+    return [p for p in candidates if p.exists()]
+
+
 class TorManager:
     """Manage a local ephemeral C Tor instance or reuse an explicit TOR_SOCKS."""
 
@@ -673,6 +749,8 @@ class TorManager:
         if env_socks:
             self.socks_addr = env_socks.strip()
             self.external = True
+            # Local `tor --version` does not describe an external TOR_SOCKS daemon.
+            self.tor_version = os.environ.get("TOR_VERSION", "").strip() or None
             return self.socks_addr
 
         if not shutil.which("tor"):
@@ -741,7 +819,8 @@ _ONION_LIST_RE = re.compile(r"[a-z2-7]{56}\.onion(:\d{1,5})?(,[a-z2-7]{56}\.onio
 class ShadeNetClient:
     """Manage `shadenet proxy` with JSON debug logging.
 
-    Tor and cache state are isolated per run. RLN slot state never is: see `slot_state`.
+    Tor and cache state are isolated per run, in separate `state` and `cache` directories under one
+    root (`warm_state_dir`, or a temporary one). RLN slot state never is: see `slot_state`.
 
     `slot_key` is the member's public identity commitment in decimal. It is required to launch
     unless `allow_single_cursor` is set. `allow_first_use` is only for an identity that has never
@@ -754,6 +833,11 @@ class ShadeNetClient:
     Using the same staked identity on another machine cannot be detected here and gets the member
     slashed. Keeping it on one machine is up to the operator.
     """
+
+    # Byte offset of this launch's first log line; None while nothing was launched.
+    _log_offset: Optional[int] = None
+    # Whether this launch logged a completed Arti bootstrap.
+    arti_bootstrapped: bool = False
 
     def __init__(
         self,
@@ -851,16 +935,28 @@ class ShadeNetClient:
         self, token: str, onion: Optional[str], extra_args: Sequence[str], no_warm: bool
     ) -> Tuple[str, pathlib.Path]:
         if self.warm_state_dir is not None:
-            self.warm_state_dir.mkdir(parents=True, exist_ok=True)
+            self.warm_state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             state_dir = self.warm_state_dir.resolve()
         else:
             # mkdtemp is 0700; Arti refuses group- or world-writable state directories.
             state_dir = pathlib.Path(tempfile.mkdtemp(prefix="shadebench-arti-")).resolve()
         self.state_dir = state_dir
+        # The lease checks the root itself; the client's XDG_STATE_HOME is one level below it.
+        nested = state_dir / "state" / "shade-tree" / "rln-slots"
+        if read_cursors(nested):
+            raise SlotStateError(f"slot cursors also exist in {nested}; cannot tell which is current")
         self._lease = SlotLease.acquire(
             os.environ, state_dir, self.shadenet_bin, self.slot_key, self.allow_first_use,
             self.allow_single_cursor, non_spending=self.non_spending,
         )
+        if self._lease.directory in state_dir.parents:
+            raise SlotStateError("benchmark state is inside the canonical slot directory")
+        xdg = {"XDG_STATE_HOME": state_dir / "state", "XDG_CACHE_HOME": state_dir / "cache"}
+        for path in xdg.values():
+            if path.is_symlink():  # could lead anywhere, including the slot directory
+                raise SlotStateError(f"benchmark state directory is a symlink: {path}")
+            path.mkdir(mode=0o700, exist_ok=True)
+            path.chmod(0o700)
         if not self.skip_epoch_wait:
             self._lease.wait_epoch(self.epoch_wait_s)
         self.listen_addr = f"127.0.0.1:{free_port()}"
@@ -869,8 +965,7 @@ class ShadeNetClient:
         for name in ("SHADENET_PREOPEN", "SHADE_TREE_PREOPEN"):
             env.pop(name, None)  # would spend a proof before the first measured request
         env.update(self._lease.child_env())
-        env["XDG_STATE_HOME"] = str(state_dir)
-        env["XDG_CACHE_HOME"] = str(state_dir)
+        env.update({name: str(path) for name, path in xdg.items()})
 
         cmd = [self.shadenet_bin, "proxy", "--listen", self.listen_addr,
                "--log-level", "debug", "--log-format", "json"]
@@ -887,6 +982,8 @@ class ShadeNetClient:
         fd = os.open(self.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         self.log_fh = os.fdopen(fd, "ab", buffering=0)
         os.chmod(self.log_path, 0o600)
+        self.arti_bootstrapped = False
+        self._log_offset = self.log_path.stat().st_size
         started = time.monotonic()
         self.proc = subprocess.Popen(
             cmd, stdin=subprocess.DEVNULL, stdout=self.log_fh, stderr=self.log_fh, env=env,
@@ -906,6 +1003,7 @@ class ShadeNetClient:
                     self.ready_ms = round((time.monotonic() - started) * 1000.0, 1)
                     # Catches a stock client that started after the preflight scan.
                     self._lease.check_concurrency(ignore=[self.proc.pid])
+                    self.note_arti_bootstrap()
                     return self.listen_addr, state_dir
             except (OSError, ValueError, http.client.HTTPException) as exc:
                 last_state = type(exc).__name__
@@ -926,6 +1024,20 @@ class ShadeNetClient:
             raise ValueError("unexpected status response")
         return doc
 
+    def note_arti_bootstrap(self, final: bool = False) -> bool:
+        """Whether this launch logged a completed Arti bootstrap. If so, mark a warm root as primed.
+
+        `stop()` checks once more, because the client can report ready just before it logs this.
+        """
+        if self._log_offset is None or self.arti_bootstrapped:
+            return self.arti_bootstrapped
+        self._log_offset, parsed = read_log_slice(self.log_path, self._log_offset, final=final)
+        if parsed["arti_bootstrapped"]:
+            if self.warm_state_dir is not None and self.state_dir is not None:
+                write_arti_marker(self.state_dir, binary_provenance(self.shadenet_bin)["sha256"])
+            self.arti_bootstrapped = True
+        return self.arti_bootstrapped
+
     def stop(self) -> None:
         """Stop the client, then check slot state. Safe to call repeatedly.
 
@@ -941,6 +1053,11 @@ class ShadeNetClient:
                 fh.close()
             except OSError as exc:
                 errors.append(exc)
+        try:
+            self.note_arti_bootstrap(final=True)
+        except (OSError, RuntimeError) as exc:  # no marker: the next launch counts as cold
+            errors.append(exc)
+        self._log_offset = None
         lease, self._lease = self._lease, None
         if lease:
             try:
@@ -951,10 +1068,10 @@ class ShadeNetClient:
                 lease.release()
         state_dir, self.state_dir = self.state_dir, None
         if state_dir:
-            stray = state_dir / "shade-tree" / "rln-slots"
-            if stray.exists():
+            stray = stray_slot_dirs(state_dir)
+            if stray:
                 # The client ignored the pinned directory. These cursors may be the only record.
-                errors.insert(0, SlotStateError(f"client wrote slot state outside the lease, kept: {stray}"))
+                errors.insert(0, SlotStateError(f"client wrote slot state outside the lease, kept: {stray[0]}"))
             elif self.warm_state_dir is None:
                 try:
                     shutil.rmtree(state_dir)
@@ -964,6 +1081,53 @@ class ShadeNetClient:
             if isinstance(errors[0], SlotStateError):
                 SlotLease.failure = str(errors[0])
             raise errors[0]
+
+
+def prime_warm_state(
+    warm_state_dir: pathlib.Path,
+    log_path: Optional[pathlib.Path] = None,
+    shadenet_bin: Optional[str] = None,
+    ready_timeout_s: float = 300.0,
+    **client_options: Any,
+) -> Dict[str, Any]:
+    """Bootstrap Arti once into `warm_state_dir`, so that a later run on it starts warm.
+
+    Only the client's local status endpoint is polled. No request goes through the proxy, so no RLN
+    slot should be spent; a cursor that moved anyway is an error. The slot lease, its epoch wait
+    and every cursor check still apply. `client_options` are those of `ShadeNetClient`.
+    """
+    root = pathlib.Path(warm_state_dir).expanduser()
+    client = ShadeNetClient(
+        log_path=log_path or root / "prime-client.log",
+        shadenet_bin=shadenet_bin,
+        ready_timeout_s=ready_timeout_s,
+        warm_state_dir=root,
+        **dict(client_options, non_spending=True),
+    )
+    preexisting = arti_state_preexisting(root)
+    before: Dict[str, Any] = {}
+    try:
+        client.start(onion=None, no_warm=False)
+        assert client._lease is not None
+        before = client._lease.before
+        deadline = time.monotonic() + ready_timeout_s
+        while not client.note_arti_bootstrap() and time.monotonic() < deadline:
+            if client.proc is None or client.proc.poll() is not None:
+                break
+            time.sleep(0.2)
+    finally:
+        client.stop()
+    if SlotLease.guard.floor != before:
+        raise SlotStateError("an RLN slot cursor moved while priming; priming must not spend slots")
+    if not client.arti_bootstrapped:
+        raise RuntimeError("no completed Arti bootstrap was logged; the directory is not primed")
+    return {
+        "warm_state_dir": str(root),
+        "marker": str(arti_marker_path(root)),
+        "tor_state_preexisting": preexisting,
+        "ready_ms": client.ready_ms,
+        "shadenet_version": client.version,
+    }
 
 
 def parse_canopy_gateways(doc: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -1011,7 +1175,7 @@ def discover_canopy_nodes(
     nodes: Dict[str, Dict[str, Any]] = {}
     try:
         _, state_dir = client.start(onion=None, no_warm=True)
-        for cf in pathlib.Path(state_dir, "shadenet").glob("canopy-*.json"):
+        for cf in pathlib.Path(state_dir, "cache", "shadenet").glob("canopy-*.json"):
             for node in parse_canopy_gateways(json.loads(cf.read_text(encoding="utf-8"))):
                 nodes[node["onion"]] = node
     finally:
@@ -1091,6 +1255,9 @@ class RunWriter:
         }
         base.update(meta)
         base.update(run_id=self.run_id, source=self._source)
+        if base.get("shadenet_bin"):
+            base["shadenet_bin"] = os.path.basename(str(base["shadenet_bin"]))
+        base = strip_local_paths(base)
         with self._lock:
             if self._events_fh.closed:
                 raise RuntimeError("run is closed")
@@ -1113,7 +1280,7 @@ class RunWriter:
     def write_event(self, event: Dict[str, Any]) -> None:
         if "timestamp" not in event:
             event["timestamp"] = utc_now_iso()
-        line = json.dumps(event, separators=(",", ":"), sort_keys=False) + "\n"
+        line = json.dumps(strip_local_paths(event), separators=(",", ":"), sort_keys=False) + "\n"
         with self._lock:
             self._events_fh.write(line)
             self._events_fh.flush()

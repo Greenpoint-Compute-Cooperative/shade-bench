@@ -25,20 +25,25 @@ from collections import defaultdict
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import OUTCOMES, STANDARD_CAVEATS
-from .provenance import sha256_file
+from .provenance import sha256_file, strip_local_paths
 from .stats import (
+    ADMISSION_MODES,
     MIN_N_P95,
     MIN_N_P99,
     MIN_N_SMALL_SAMPLE,
     MISSING_OUTCOME,
     OBSERVATION_OUTCOME,
+    _has_retries,
+    _is_ambiguous,
     fleet_aggregate,
     outcome_counts,
     paired_differences,
     paired_fleet_differences,
     retry_summary,
+    stratify_by_admission_mode,
     summarize_values,
 )
+from .suites.dataplane import MIN_TRANSFER_BYTES, MIN_TRANSFER_WINDOW_S
 
 # (workload_key, title, description, kind, timing_label, throughput_label)
 WORKLOAD_SPECS: List[Tuple[str, str, str, str, str, Optional[str]]] = [
@@ -151,7 +156,10 @@ ARM_LABELS = {
     "shadenet": "ShadeNet",
 }
 
-_VERIFIED_ADMISSION_MODES = ("book_open", "ticket_spend", "plain_tunnel")
+_KNOWN_ADMISSION_MODES = tuple(m for m in ADMISSION_MODES if m != "unknown")
+
+# True of every pinned run by design, so it limits what a claim covers instead of voiding it.
+_SCOPE_NOTES = ("pinned_no_failover",)
 
 _NON_SCORED_WORKLOADS = frozenset(
     {"client_bootstrap", "admission_window", "fanout_4x100k_stream"}
@@ -206,7 +214,8 @@ def _notices(summary):
     if q:
         yield (f"Downloads: content_verified={q['content_verified']}, length_only={q['length_only']}. "
                f"Budget queued attempts excluded from network timings: {q['queued_attempts']} "
-               f"(known wait: {q['queued_s']:.3f}s). Arm blocks skipped after warmup failure: {q['warmup_failed']}.")
+               f"(known wait: {q['queued_s']:.3f}s). Arm blocks with failed warmup "
+               f"(scored slots recorded as MISSING): {q['warmup_failed']}.")
 
 
 def _snapshot_title(snap):
@@ -238,6 +247,28 @@ def _extract_ttfb_s(ev: Dict[str, Any]) -> Optional[float]:
     if val == 0.0 and not curl.get("http_code"):
         return None
     return val
+
+
+def _transfer_excluded_reason(ev: Dict[str, Any]) -> Optional[str]:
+    """Why an OK download has no usable post-TTFB transfer rate, or None if it has one.
+
+    The floors are applied again here so that runs recorded before they existed follow them too.
+    """
+    if ev.get("transfer_excluded_reason"):
+        return str(ev["transfer_excluded_reason"])
+    size = _finite_nonneg(ev.get("payload_bytes_down"))
+    if size is not None and size < MIN_TRANSFER_BYTES:
+        return "below_min_bytes"
+    window = _finite_nonneg(ev.get("transfer_s"))
+    if window is None or not _finite_nonneg(ev.get("transfer_down_mbps")):
+        return "not_recorded"
+    return "below_min_window" if window < MIN_TRANSFER_WINDOW_S else None
+
+
+def _extract_transfer(ev: Dict[str, Any], field: str) -> Optional[float]:
+    if _queued(ev) or _transfer_excluded_reason(ev):
+        return None
+    return _finite_nonneg(ev.get(field))
 
 
 def _extract_tls_s(ev: Dict[str, Any]) -> Optional[float]:
@@ -294,7 +325,7 @@ def _effective_admission_mode(ev: Dict[str, Any]) -> str:
     if ev.get("arm") != "shadenet":
         return "not_applicable"
     rm = ev.get("reuse_mode")
-    if rm in _VERIFIED_ADMISSION_MODES:
+    if rm in _KNOWN_ADMISSION_MODES:
         return str(rm)
     return "unknown"
 
@@ -347,6 +378,15 @@ def _fmt_retries_short(ret: Dict[str, Any]) -> str:
     if tot == 0:
         return f"0 ({tel} obs)"
     return f"{tot} ({ev_r}/{tel} ev)"
+
+
+def _has_known_admission(by_mode: Dict[str, Any]) -> bool:
+    return any((by_mode.get(m) or {}).get("n", 0) > 0 for m in _KNOWN_ADMISSION_MODES)
+
+
+def _fmt_mode_flags(mst: Dict[str, Any]) -> str:
+    flags = [f"{k}={mst[k + '_events']}" for k in ("retry", "ambiguous") if mst.get(k + "_events")]
+    return f" ({', '.join(flags)})" if flags else ""
 
 
 def _count_field(events: Sequence[Dict[str, Any]], key: str) -> Dict[str, int]:
@@ -521,9 +561,133 @@ def _tor_impl_family(tor_impl: Optional[str]) -> str:
         return "none"
     if "arti" in s:
         return "arti"
-    if "c-tor" in s or "ctor" in s:
+    if "c-tor" in s or "c_tor" in s or "ctor" in s:
         return "c-tor"
     return s
+
+
+def _arm_tor_field(
+    key: str,
+    arm: str,
+    arm_events: Sequence[Dict[str, Any]],
+    meta: Dict[str, Any],
+    *,
+    ignore_unknown: bool = False,
+) -> str:
+    """One run-level value of a Tor field for an arm: the only value seen, or `mixed`.
+
+    An explicit `unknown` next to a known value also makes the arm mixed, unless `ignore_unknown`.
+    Events without the field say nothing.
+    """
+    vals = {str(e[key]) for e in arm_events if e.get(key)}
+    if ignore_unknown or vals == {"unknown"}:
+        vals.discard("unknown")
+    if not vals:
+        recorded = (meta.get(key + "_by_arm") or {}).get(arm)
+        vals.add(str(recorded or ("none" if arm == "direct" else "unknown")))
+    return vals.pop() if len(vals) == 1 else "mixed"
+
+
+def _arm_tor_info(
+    arm: str, arm_events: Sequence[Dict[str, Any]], meta: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Tor client and Tor state of one arm over the whole run, and how each was established."""
+    tor_impl, known = _arm_tor_impl(arm, arm_events, meta)
+    impl_source = _arm_tor_field("tor_impl_source", arm, arm_events, meta, ignore_unknown=True)
+    blocks: Dict[str, set] = defaultdict(set)
+    for e in arm_events:
+        if e.get("tor_state_mode"):
+            blocks[str(e["tor_state_mode"])].add(e.get("block"))
+    return {
+        "tor_impl": tor_impl,
+        "tor_impl_verified": known and impl_source not in ("operator_declared", "mixed"),
+        "tor_impl_source": impl_source,
+        "tor_state_mode": _arm_tor_field("tor_state_mode", arm, arm_events, meta),
+        "tor_state_source": _arm_tor_field("tor_state_source", arm, arm_events, meta),
+        "tor_state_blocks": {mode: len(ids) for mode, ids in sorted(blocks.items())},
+    }
+
+
+def _fmt_tor_state(info: Dict[str, Any]) -> str:
+    """Tor state for display, or an empty string when there is nothing to say."""
+    mode = info.get("tor_state_mode")
+    if not mode or mode in ("none", "unknown"):
+        return ""
+    return f"{mode}, declared" if info.get("tor_state_source") == "operator_declared" else str(mode)
+
+
+def _observed_exits(
+    events: Sequence[Dict[str, Any]], *, include_empty: bool = False
+) -> Optional[Dict[str, Any]]:
+    """Which exits served the scored OK ShadeNet requests. Diagnostic only, never an estimand.
+
+    `n` counts every attributed OK event of an exit. Latency from different workloads is not
+    comparable, so `p50`, `min` and `max` (seconds) cover only `latency_workload`, with
+    `latency_n` samples. Returns None when no gateway was observed at all unless `include_empty`.
+    """
+    ok = [
+        e
+        for e in events
+        if e.get("arm") == "shadenet"
+        and e.get("outcome") == "OK"
+        and e.get("scored", True)
+        and e.get("workload") not in _NON_SCORED_WORKLOADS
+        and e.get("workload") != "warmup"
+    ]
+    if not include_empty and not any(
+        e.get("observed_gateway") or e.get("observed_gateways") or e.get("gateway_ambiguous")
+        for e in ok
+    ):
+        return None
+    by_exit: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    ambiguous = 0
+    for e in ok:
+        if e.get("gateway_ambiguous") or len(set(e.get("observed_gateways") or [])) > 1:
+            ambiguous += 1
+        elif e.get("observed_gateway"):
+            by_exit[str(e["observed_gateway"])].append(e)
+    attributed = sum(len(evs) for evs in by_exit.values())
+    present = {_effective_workload(e) for evs in by_exit.values() for e in evs}
+    order = [spec[0] for spec in WORKLOAD_SPECS if spec[0] in present] + sorted(present)
+    latency_workload = order[0] if order else None
+    out: Dict[str, Any] = {}
+    for gateway, evs in sorted(by_exit.items()):
+        vals = [
+            v
+            for e in evs
+            if _effective_workload(e) == latency_workload and (v := _extract_total_s(e)) is not None
+        ]
+        dist = summarize_values(vals)
+        out[gateway] = {
+            "n": len(evs), "latency_n": dist["n"],
+            "p50": dist["p50"], "min": dist["min"], "max": dist["max"],
+        }
+    return {
+        "distinct_count": len(by_exit),
+        "attributed_ok": attributed,
+        "ambiguous_ok": ambiguous,
+        "unattributed_ok": len(ok) - attributed - ambiguous,
+        "total_ok": len(ok),
+        "latency_workload": latency_workload,
+        "by_exit": out,
+    }
+
+
+def _observed_routing_mode(
+    meta: Dict[str, Any], events: Sequence[Dict[str, Any]]
+) -> str:
+    if meta.get("routing_mode"):
+        return str(meta["routing_mode"])
+    vals = {
+        str(e["routing_mode"])
+        for e in events
+        if e.get("outcome") != OBSERVATION_OUTCOME and e.get("routing_mode")
+    }
+    if len(vals) == 1:
+        return next(iter(vals))
+    if len(vals) > 1:
+        return "mixed"
+    return "unknown"
 
 
 def _arm_tor_impl(
@@ -571,7 +735,11 @@ def _pair_confounders(
     schedule: str,
     mode_filter_a: Optional[str] = None,
     events_a: Sequence[Dict[str, Any]] = (),
+    routing_mode: Optional[str] = None,
+    extra_confounders: Sequence[str] = (),
 ) -> List[str]:
+    """Confounders of a comparison. Tor state is judged on the matched pairs only, so it arrives in
+    `extra_confounders` from `stats` and not from run-level arm values."""
     confounders: List[str] = []
     fam_a = _tor_impl_family(tor_impl_a)
     fam_b = _tor_impl_family(tor_impl_b)
@@ -584,6 +752,9 @@ def _pair_confounders(
             confounders.append(f"tor_impl_mismatch({tor_impl_a}_vs_{tor_impl_b})")
     elif fam_a != fam_b:
         confounders.append(f"different_transport({tor_impl_a}_vs_{tor_impl_b})")
+
+    if routing_mode == "pinned" and "shadenet" in (arm_a, arm_b):
+        confounders.append("pinned_no_failover")
 
     if not exit_ips_a or not exit_ips_b:
         confounders.append("exit_ip_unverified")
@@ -598,6 +769,10 @@ def _pair_confounders(
         modes = {_effective_admission_mode(e) for e in ok_a}
         if not modes or "unknown" in modes or len(modes) > 1:
             confounders.append("mixed_or_unverified_admission_mode")
+
+    for extra in extra_confounders:
+        if extra not in confounders:
+            confounders.append(extra)
     return confounders
 
 
@@ -607,6 +782,7 @@ def _pair_confounders(
 
 def summarize_dataplane(meta: Dict[str, Any], events: List[Dict[str, Any]]) -> Dict[str, Any]:
     arms = list(meta.get("arms") or sorted({e.get("arm") for e in events if e.get("arm")}))
+    routing_mode = _observed_routing_mode(meta, events)
 
     meta_nodes = [
         str(n["onion"])
@@ -622,6 +798,20 @@ def summarize_dataplane(meta: Dict[str, Any], events: List[Dict[str, Any]]) -> D
     )
     selected_node_ids = meta_nodes if meta_nodes else event_nodes
     selected_nodes_count = len(selected_node_ids)
+    # In canopy mode the client picks the exit, so an exit groups only the ShadeNet arm. The block
+    # is the one unit all arms share, whichever exit served them.
+    by_block = routing_mode == "canopy"
+    unit_word = "block" if by_block else "node"
+    if by_block:
+        blocks = meta.get("blocks")
+        selected_nodes_count = blocks if type(blocks) is int else len({e.get("block") for e in events})
+
+    def unit(ev: Dict[str, Any]) -> str:
+        if by_block:
+            return f"block-{ev.get('block')}"
+        return str(ev.get("node_onion") or ev.get("node_id") or "single")
+
+    unit_fn = unit if by_block else None
 
     bootstrap_events = [e for e in events if e.get("workload") == "client_bootstrap"]
     warmup_events = [e for e in events if e.get("workload") == "warmup"]
@@ -633,6 +823,7 @@ def summarize_dataplane(meta: Dict[str, Any], events: List[Dict[str, Any]]) -> D
 
     # Build per-arm lifecycle funnel: selected -> bootstrapped -> attempted -> completed -> failed
     arm_funnel: Dict[str, Any] = {}
+    arms_info: Dict[str, Any] = {}
     bootstrap_by_arm: Dict[str, Any] = {}
     for arm in arms:
         a_boot = [e for e in bootstrap_events if e.get("arm") == arm]
@@ -651,12 +842,12 @@ def summarize_dataplane(meta: Dict[str, Any], events: List[Dict[str, Any]]) -> D
         boot_oc = outcome_counts(a_boot)
         boot_applicable = bool(a_boot) or arm in ("tor", "shadenet")
         boot_ok_nodes = {
-            str(e.get("node_onion") or e.get("node_id") or "single")
+            unit(e)
             for e in a_boot
             if e.get("outcome") == "OK"
         }
         boot_failed_nodes = {
-            str(e.get("node_onion") or e.get("node_id") or "single")
+            unit(e)
             for e in a_boot
             if e.get("outcome") not in ("OK", OBSERVATION_OUTCOME)
         }
@@ -669,17 +860,17 @@ def summarize_dataplane(meta: Dict[str, Any], events: List[Dict[str, Any]]) -> D
 
         scored_oc = outcome_counts(a_scored)
         scored_nodes_attempted = {
-            str(e.get("node_onion") or e.get("node_id") or "single")
+            unit(e)
             for e in a_scored
             if e.get("outcome") != MISSING_OUTCOME
         }
         scored_nodes_completed = {
-            str(e.get("node_onion") or e.get("node_id") or "single")
+            unit(e)
             for e in a_scored
             if e.get("outcome") == "OK"
         }
         scored_nodes_failed = {
-            str(e.get("node_onion") or e.get("node_id") or "single")
+            unit(e)
             for e in a_scored
             if e.get("outcome") != "OK"
         } | boot_failed_nodes
@@ -689,8 +880,8 @@ def summarize_dataplane(meta: Dict[str, Any], events: List[Dict[str, Any]]) -> D
             if n not in scored_nodes_failed
         }
 
-        warm_lat = fleet_aggregate(a_warm, _extract_total_s)
-        tor_impl, tor_impl_verified = _arm_tor_impl(arm, a_scored or a_warm or a_boot, meta)
+        warm_lat = fleet_aggregate(a_warm, _extract_total_s, unit_fn=unit_fn)
+        arms_info[arm] = _arm_tor_info(arm, a_scored + a_warm + a_boot, meta)
         boot_summary = {
             "applicable": boot_applicable,
             "attempted": boot_oc["attempted"],
@@ -704,8 +895,7 @@ def summarize_dataplane(meta: Dict[str, Any], events: List[Dict[str, Any]]) -> D
         bootstrap_by_arm[arm] = boot_summary
 
         arm_funnel[arm] = {
-            "tor_impl": tor_impl,
-            "tor_impl_verified": tor_impl_verified,
+            **arms_info[arm],
             "nodes": {
                 "selected": selected_nodes_count,
                 "bootstrapped": boot_summary["bootstrapped_nodes"],
@@ -758,25 +948,28 @@ def summarize_dataplane(meta: Dict[str, Any], events: List[Dict[str, Any]]) -> D
             a_evs = [e for e in wl_events if e.get("arm") == arm]
             if not a_evs:
                 continue
-            lat = fleet_aggregate(a_evs, _extract_total_s)
+            lat = fleet_aggregate(a_evs, _extract_total_s, unit_fn=unit_fn)
             ttfb_vals_exist = any(
                 e.get("outcome") == "OK" and _extract_ttfb_s(e) is not None for e in a_evs
             )
             ttfb = (
-                fleet_aggregate(a_evs, _extract_ttfb_s)
+                fleet_aggregate(a_evs, _extract_ttfb_s, unit_fn=unit_fn)
                 if ttfb_vals_exist
                 else None
             )
             ret = retry_summary(a_evs)
             boot_nodes = bootstrap_by_arm[arm]["bootstrapped_nodes"]
+            units_attempted = len({unit(e) for e in a_evs if e.get("outcome") != MISSING_OUTCOME})
+            units_ok = len({unit(e) for e in a_evs if e.get("outcome") == "OK"})
+            units_failed = len({unit(e) for e in a_evs if e.get("outcome") != "OK"})
             warnings: List[str] = []
             if lat["fleet"]["small_sample_warning"]:
-                warnings.append(f"fleet nodes: {lat['fleet']['small_sample_warning']}")
+                warnings.append(f"fleet {unit_word}s: {lat['fleet']['small_sample_warning']}")
             if lat["pooled"]["small_sample_warning"]:
                 warnings.append(f"pooled attempts: {lat['pooled']['small_sample_warning']}")
-            if selected_nodes_count > lat["n_nodes_attempted"]:
+            if selected_nodes_count > units_attempted:
                 warnings.append(
-                    f"{selected_nodes_count - lat['n_nodes_attempted']}/{selected_nodes_count} selected nodes did not attempt this workload"
+                    f"{selected_nodes_count - units_attempted}/{selected_nodes_count} selected {unit_word}s did not attempt this workload"
                 )
             if lat["outcomes"]["missing"] > 0:
                 warnings.append(f"{lat['outcomes']['missing']} missing slot(s)")
@@ -787,10 +980,10 @@ def summarize_dataplane(meta: Dict[str, Any], events: List[Dict[str, Any]]) -> D
                 "nodes": {
                     "selected": selected_nodes_count,
                     "bootstrapped": boot_nodes,
-                    "attempted": lat["n_nodes_attempted"],
-                    "completed": lat["n_nodes_ok"],
-                    "failed": lat["n_nodes_failed"],
-                    "unreached": max(0, selected_nodes_count - lat["n_nodes_attempted"]),
+                    "attempted": units_attempted,
+                    "completed": units_ok if by_block else lat["n_nodes_ok"],
+                    "failed": units_failed,
+                    "unreached": max(0, selected_nodes_count - units_attempted),
                 },
                 "n_nodes_total": lat["n_nodes_total"],
                 "n_nodes_attempted": lat["n_nodes_attempted"],
@@ -810,13 +1003,34 @@ def summarize_dataplane(meta: Dict[str, Any], events: List[Dict[str, Any]]) -> D
                 "warnings": warnings,
             }
             if kind in ("dl", "fanout"):
-                dl = fleet_aggregate(a_evs, lambda e: None if _queued(e) else e.get("down_mbps"), digits=3)
+                dl = fleet_aggregate(a_evs, lambda e: None if _queued(e) else e.get("down_mbps"), digits=3, unit_fn=unit_fn)
                 entry["down_mbps_fleet"] = dl["fleet"]
                 entry["down_mbps_pooled"] = dl["pooled"]
+                if kind == "dl":
+                    for field, digits in (("transfer_down_mbps", 3), ("transfer_s", 4)):
+                        xfer = fleet_aggregate(
+                            a_evs, lambda e: _extract_transfer(e, field), digits=digits, unit_fn=unit_fn
+                        )
+                        entry[field + "_fleet"] = xfer["fleet"]
+                        entry[field + "_pooled"] = xfer["pooled"]
+                    # Budget-queued events have no network timing at all; `quality` counts those.
+                    reasons: Dict[str, int] = defaultdict(int)
+                    for e in a_evs:
+                        if e.get("outcome") == "OK" and not _queued(e) and (why := _transfer_excluded_reason(e)):
+                            reasons[why] += 1
+                    entry["transfer_excluded_count"] = sum(reasons.values())
+                    entry["transfer_excluded_reasons"] = dict(sorted(reasons.items()))
             elif kind == "ul":
-                ul = fleet_aggregate(a_evs, lambda e: None if _queued(e) else e.get("up_mbps"), digits=3)
+                ul = fleet_aggregate(a_evs, lambda e: None if _queued(e) else e.get("up_mbps"), digits=3, unit_fn=unit_fn)
                 entry["up_mbps_fleet"] = ul["fleet"]
                 entry["up_mbps_pooled"] = ul["pooled"]
+            if arm == "shadenet":
+                entry["by_admission_mode"] = stratify_by_admission_mode(
+                    a_evs, _effective_admission_mode, _extract_total_s, unit_fn=unit_fn
+                )
+                exits = _observed_exits(a_evs)
+                if exits:
+                    entry["observed_exits"] = exits
             arm_stats[arm] = entry
 
         # Paired differences across arms by (block, repeat, call_index)
@@ -834,7 +1048,7 @@ def summarize_dataplane(meta: Dict[str, Any], events: List[Dict[str, Any]]) -> D
                     continue
                 evs_a = [e for e in wl_events if e.get("arm") == arm_a]
                 evs_b = [e for e in wl_events if e.get("arm") == arm_b]
-                pd = paired_fleet_differences(evs_a, evs_b, _extract_total_s, digits=4)
+                pd = paired_fleet_differences(evs_a, evs_b, _extract_total_s, digits=4, unit_fn=unit_fn)
                 ti_a, _ = _arm_tor_impl(arm_a, evs_a, meta)
                 ti_b, _ = _arm_tor_impl(arm_b, evs_b, meta)
                 confs = _pair_confounders(
@@ -846,6 +1060,8 @@ def summarize_dataplane(meta: Dict[str, Any], events: List[Dict[str, Any]]) -> D
                     exit_ips_b=_arm_exit_ips(arm_b, evs_b, meta),
                     schedule=wl_schedule["schedule"],
                     events_a=evs_a,
+                    routing_mode=routing_mode,
+                    extra_confounders=pd.get("confounders") or (),
                 )
                 paired_diffs_s[pair_key] = {
                     "arm_a": arm_a,
@@ -869,13 +1085,22 @@ def summarize_dataplane(meta: Dict[str, Any], events: List[Dict[str, Any]]) -> D
 
     sh_events = [e for e in events if e.get("arm") == "shadenet"]
     phases_summary = _summarize_admission_phases(sh_events)
+    exits = _observed_exits(events, include_empty=by_block)
 
     return {
         "suite": "dataplane",
         "meta": meta,
+        "routing_mode": routing_mode,
         "total_events": len(events),
         "quality": _quality(events),
         "selected_nodes": selected_nodes_count,
+        "selection_unit": unit_word,
+        "aggregation_unit": "block" if by_block else "exit",
+        "arms_info": arms_info,
+        **({"observed_exits": exits} if exits else {}),
+        "observed_gateways": sorted({
+            str(g) for e in events for g in (e.get("observed_gateways") or [])
+        }),
         "schedule": _summarize_schedule(meta, events),
         "observed_metadata": _summarize_observed_metadata(meta, events),
         "funnel": arm_funnel,
@@ -913,6 +1138,7 @@ def summarize_phases(meta: Dict[str, Any], events: List[Dict[str, Any]]) -> Dict
     ]
 
     overall_schedule = _summarize_schedule(meta, scored_events)
+    routing_mode = _observed_routing_mode(meta, events)
     arm_summaries: Dict[str, Any] = {}
     arm_funnel: Dict[str, Any] = {}
     bootstrap_by_arm: Dict[str, Any] = {}
@@ -973,7 +1199,7 @@ def summarize_phases(meta: Dict[str, Any], events: List[Dict[str, Any]]) -> Dict
             v * 1000.0 for e in ok_evs if (v := _extract_tls_s(e)) is not None
         ]
 
-        tor_impl, tor_impl_verified = _arm_tor_impl(arm, a_evs or a_warm or a_boot, meta)
+        tor_info = _arm_tor_info(arm, a_evs + a_warm + a_boot, meta)
         exit_ips = _arm_exit_ips(arm, a_evs or a_warm, meta)
         oc = outcome_counts(a_evs)
         tot_summary = summarize_values(total_vals_ms, digits=1)
@@ -984,8 +1210,10 @@ def summarize_phases(meta: Dict[str, Any], events: List[Dict[str, Any]]) -> Dict
         warnings: List[str] = []
         if tot_summary["small_sample_warning"]:
             warnings.append(tot_summary["small_sample_warning"])
-        if not tor_impl_verified and arm != "direct":
-            warnings.append("Tor client implementation unverified (tor_impl=unknown)")
+        if tor_info["tor_impl_source"] == "operator_declared":
+            warnings.append("Tor client implementation declared by the operator, not observed")
+        elif not tor_info["tor_impl_verified"] and arm != "direct":
+            warnings.append(f"Tor client implementation unverified (tor_impl={tor_info['tor_impl']})")
         if not exit_ips:
             warnings.append("exit IP not observed")
         if oc["missing"] > 0:
@@ -1010,8 +1238,7 @@ def summarize_phases(meta: Dict[str, Any], events: List[Dict[str, Any]]) -> Dict
         }
 
         entry: Dict[str, Any] = {
-            "tor_impl": tor_impl,
-            "tor_impl_verified": tor_impl_verified,
+            **tor_info,
             "observed_exit_ips": exit_ips,
             "timing_label": "curl total_s (ms)",
             "outcomes": oc,
@@ -1029,23 +1256,29 @@ def summarize_phases(meta: Dict[str, Any], events: List[Dict[str, Any]]) -> Dict
 
         if arm == "shadenet":
             by_mode: Dict[str, Any] = {}
-            for mode in _VERIFIED_ADMISSION_MODES:
-                m_evs = [e for e in ok_evs if _effective_admission_mode(e) == mode]
+            seen_modes = {_effective_admission_mode(e) for e in a_evs}
+            for mode in [*ADMISSION_MODES, *sorted(seen_modes - set(ADMISSION_MODES))]:
+                m_evs = [e for e in a_evs if _effective_admission_mode(e) == mode]
                 if m_evs:
                     m_vals = [
-                        v * 1000.0 for e in m_evs if (v := _extract_total_s(e)) is not None
+                        v * 1000.0
+                        for e in m_evs
+                        if e.get("outcome") == "OK" and (v := _extract_total_s(e)) is not None
                     ]
                     corr_kinds = sorted(
                         {str(e.get("timing_correlation") or "legacy") for e in m_evs}
                     )
                     by_mode[mode] = {
                         "n": len(m_vals),
+                        "retry_events": sum(1 for e in m_evs if _has_retries(e)),
+                        "ambiguous_events": sum(1 for e in m_evs if _is_ambiguous(e)),
+                        "outcomes": outcome_counts(m_evs),
                         "total_ms": summarize_values(m_vals, digits=1),
                         "timing_correlation": corr_kinds,
                     }
             entry["by_admission_mode"] = by_mode
             entry["unverified_admission_mode_ok_count"] = sum(
-                1 for e in ok_evs if _effective_admission_mode(e) not in _VERIFIED_ADMISSION_MODES
+                1 for e in ok_evs if _effective_admission_mode(e) not in _KNOWN_ADMISSION_MODES
             )
         arm_summaries[arm] = entry
 
@@ -1086,6 +1319,11 @@ def summarize_phases(meta: Dict[str, Any], events: List[Dict[str, Any]]) -> Dict
                 pair_issues.add('pair_schedule_not_parallel')
             if a.get('admission_mode') != 'ticket_spend' or a.get('timing_correlation') != 'verified':
                 pair_issues.add('ticket_spend_timing_unverified')
+            states = {a.get('tor_state_mode'), b.get('tor_state_mode')}
+            if not states <= {'cold', 'warm'}:
+                pair_issues.add('tor_state_unverified')
+            elif len(states) == 2:
+                pair_issues.add('cold_vs_warm_tor_state')
 
         pd = paired_differences(evs_a, evs_b, _ms_extractor, digits=1,
                                 on_pair=check_pair if mode_filter else None)
@@ -1101,8 +1339,14 @@ def summarize_phases(meta: Dict[str, Any], events: List[Dict[str, Any]]) -> Dict
             schedule=overall_schedule["schedule"],
             mode_filter_a=mode_filter,
             events_a=evs_a,
+            routing_mode=routing_mode,
+            extra_confounders=pd.get("confounders") or (),
         )
+        scope_notes: List[str] = []
         if mode_filter == 'ticket_spend':
+            # Every control was checked on each matched pair, which is stricter than the arm-level
+            # list. Scope notes are not controls: they stay disclosed next to the claim.
+            scope_notes = [c for c in confs if c in _SCOPE_NOTES]
             confs = sorted(pair_issues)
             if pd['n_pairs'] < MIN_PROTOCOL_ISOLATION_PAIRS:
                 confs.append('insufficient verified pairs (n < 20)')
@@ -1125,11 +1369,15 @@ def summarize_phases(meta: Dict[str, Any], events: List[Dict[str, Any]]) -> Dict
             "n_b_ok": pd["n_b_ok"],
             "unpaired_a": pd["unpaired_a"],
             "unpaired_b": pd["unpaired_b"],
+            "unmatched_a": pd["unmatched_a"],
+            "unmatched_b": pd["unmatched_b"],
             "unkeyed_a": pd["unkeyed_a"],
             "unkeyed_b": pd["unkeyed_b"],
             "ambiguous_keys": pd["ambiguous_keys"],
             "diff_ms": pd["diff"],
             "confounders": confs,
+            "scope_notes": scope_notes,
+            "pair_confounder_counts": pd["pair_confounder_counts"],
             "protocol_isolation_supported": iso_ok,
             "claim_label": claim_label,
         }
@@ -1156,12 +1404,14 @@ def summarize_phases(meta: Dict[str, Any], events: List[Dict[str, Any]]) -> Dict
             "p50_ms": tp["diff_ms"]["p50"],
             "n_pairs": tp["n_pairs"],
             "basis": "paired_by_block_repeat",
+            "scope_notes": tp["scope_notes"],
         }
 
     sh_events = [e for e in events if e.get("arm") == "shadenet"]
     return {
         "suite": "phases",
         "meta": meta,
+        "routing_mode": routing_mode,
         "total_events": len(events),
         "quality": _quality(events),
         "schedule": overall_schedule,
@@ -1174,6 +1424,7 @@ def summarize_phases(meta: Dict[str, Any], events: List[Dict[str, Any]]) -> Dict
         "protocol_isolation": {
             "supported": protocol_isolation_supported,
             "reasons": iso_reasons,
+            "scope_notes": (paired_deltas_ms.get("shadenet_ticket_over_plain_onion_ms") or {}).get("scope_notes", []),
         },
         "layer_deltas_ms": layer_deltas_ms,
         "admission_phases": _summarize_admission_phases(sh_events),
@@ -1243,11 +1494,14 @@ def format_terminal_report(summary: Dict[str, Any]) -> str:
 
     if suite == "dataplane":
         sched = (summary.get("schedule") or {}).get("schedule", "unverified")
+        routing = summary.get("routing_mode") or "unknown"
         lines.append(
-            f"Selected nodes: {summary.get('selected_nodes', 0)} | Schedule: {sched}"
+            f"Selected {summary.get('selection_unit', 'node')}s: {summary.get('selected_nodes', 0)} | Routing: {routing} | Schedule: {sched}"
         )
+        agg_unit = summary.get("aggregation_unit", "exit")
         lines.append(
-            "Aggregation: per-node median first, then fleet median (p95 requires n>=20, p99 requires n>=100)."
+            f"Aggregation: per-{agg_unit} median first, then the median across {agg_unit}s, for every arm "
+            "(p95 requires n>=20, p99 requires n>=100)."
         )
         lines.append(
             "Non-OK outcomes, MISSING slots, and OBSERVATION windows are never folded into latency or goodput.\n"
@@ -1256,9 +1510,10 @@ def format_terminal_report(summary: Dict[str, Any]) -> str:
         # Explicit lifecycle funnel
         funnel = summary.get("funnel") or {}
         if funnel:
-            lines.append("[Run Funnel by Arm (Nodes & Scored Attempts)]")
+            unit_title = summary.get("selection_unit", "node").capitalize() + "s"
+            lines.append(f"[Run Funnel by Arm ({unit_title} & Scored Attempts)]")
             lines.append(
-                f"  {'Arm':<12s} {'Tor Impl':<16s} {'Nodes Sel/Boot/Att/OK/Fail':<28s} "
+                f"  {'Arm':<12s} {'Tor Impl':<16s} {unit_title + ' Sel/Boot/Att/OK/Fail':<28s} "
                 f"{'Scored Att/OK/Fail/Miss':<26s} {'Retries':<14s}"
             )
             for arm, fn in funnel.items():
@@ -1267,11 +1522,23 @@ def format_terminal_report(summary: Dict[str, Any]) -> str:
                 node_str = f"{nd['selected']}/{boot_s}/{nd['attempted']}/{nd['completed']}/{nd['failed']}"
                 sc = fn["scored_attempts"]
                 att_str = f"{sc['attempted']}/{sc['completed']}/{sc['failed']}/{sc['missing']}"
+                ti_s = str(fn["tor_impl"])
+                state_s = _fmt_tor_state(fn)
+                if state_s:
+                    ti_s = f"{ti_s} ({state_s})"
                 lines.append(
-                    f"  {arm:<12s} {fn['tor_impl']:<16s} {node_str:<28s} "
+                    f"  {arm:<12s} {ti_s:<16s} {node_str:<28s} "
                     f"{att_str:<26s} {_fmt_retries_short(fn['retries']):<14s}"
                 )
             lines.append("")
+
+        exits = summary.get("observed_exits")
+        if exits:
+            lines.append(
+                f"[Observed Exits (diagnostic only)]  {exits['distinct_count']} distinct | scored OK ShadeNet "
+                f"requests: {exits['attributed_ok']} attributed, {exits['ambiguous_ok']} ambiguous, "
+                f"{exits['unattributed_ok']} unattributed, {exits['total_ok']} total\n"
+            )
 
         for wl_key, wl in (summary.get("workloads") or {}).items():
             wl_sched = (wl.get("schedule") or {}).get("schedule", "unverified")
@@ -1288,7 +1555,11 @@ def format_terminal_report(summary: Dict[str, Any]) -> str:
                 (st.get("retries") or {}).get("supported")
                 for st in (wl.get("arms") or {}).values()
             )
-            hdr = f"  {'Arm':<12s} {'Outcomes':<24s} {'n_nd':>4s} {'p50':>9s} {'p95':>9s}"
+            show_xfer = wl["kind"] == "dl" and any(
+                (st.get("transfer_down_mbps_fleet") or {}).get("p50") is not None
+                for st in (wl.get("arms") or {}).values()
+            )
+            hdr = f"  {'Arm':<12s} {'Outcomes':<24s} {'n_bl' if agg_unit == 'block' else 'n_ex':>4s} {'p50':>9s} {'p95':>9s}"
             if show_p99:
                 hdr += f" {'p99':>9s}"
             hdr += f" {'Min..Max':>17s}"
@@ -1296,6 +1567,8 @@ def format_terminal_report(summary: Dict[str, Any]) -> str:
                 hdr += f" {'TTFB p50':>10s}"
             if wl["kind"] == "dl":
                 hdr += f" {'DL Goodput':>13s}"
+                if show_xfer:
+                    hdr += f" {'post-TTFB xfer':>14s}"
             elif wl["kind"] == "ul":
                 hdr += f" {'UL Goodput':>13s}"
             elif wl["kind"] == "fanout":
@@ -1328,12 +1601,30 @@ def format_terminal_report(summary: Dict[str, Any]) -> str:
                 if wl["kind"] in ("dl", "fanout"):
                     rate = (st.get("down_mbps_fleet") or {}).get("p50")
                     row += f" {_fmt_num(rate, 'Mbit/s'):>13s}"
+                    if show_xfer:
+                        xrate = (st.get("transfer_down_mbps_fleet") or {}).get("p50")
+                        row += f" {_fmt_num(xrate, 'Mbit/s'):>14s}"
                 elif wl["kind"] == "ul":
                     rate = (st.get("up_mbps_fleet") or {}).get("p50")
                     row += f" {_fmt_num(rate, 'Mbit/s'):>13s}"
                 if show_ret:
                     row += f" {_fmt_retries_short(st.get('retries') or {}):>13s}"
                 lines.append(row)
+                if st.get("transfer_excluded_count"):
+                    lines.append(
+                        f"    post-TTFB transfer rate ({arm}): {st['transfer_excluded_count']} OK download(s) excluded ("
+                        + ", ".join(f"{k}={v}" for k, v in st["transfer_excluded_reasons"].items()) + ")"
+                    )
+                by_adm = st.get("by_admission_mode") or {}
+                if _has_known_admission(by_adm):
+                    for mode, mst in by_adm.items():
+                        if mst.get("n", 0) > 0:
+                            mfl = mst["latency_s_fleet"]
+                            mp95 = _fmt_ms(mfl["p95"]) if mfl.get("p95_supported") else "-"
+                            lines.append(
+                                f"    |- admission={mode:<20s} (n={mst['n']:<3d}) "
+                                f"p50={_fmt_ms(mfl['p50']):>9s} p95={mp95:>9s}{_fmt_mode_flags(mst)}"
+                            )
                 if st.get("warnings"):
                     lines.append(f"    ! warnings ({arm}): " + "; ".join(st["warnings"]))
 
@@ -1349,7 +1640,7 @@ def format_terminal_report(summary: Dict[str, Any]) -> str:
                         conf_s = f" | confounders={','.join(pd['confounders'])}" if pd.get("confounders") else ""
                         lines.append(
                             f"    {pk}: fleet p50={_fmt_signed_ms(p50_ms)} "
-                            f"(n_pairs={pd['n_pairs']}, n_nodes={pd['n_nodes_paired']}){conf_s}"
+                            f"(n_pairs={pd['n_pairs']}, n_{agg_unit}s={pd['n_nodes_paired']}){conf_s}"
                         )
             lines.append("")
 
@@ -1373,6 +1664,11 @@ def format_terminal_report(summary: Dict[str, Any]) -> str:
         lines.append(f"Schedule: {sched} | Protocol isolation supported: {bool(iso.get('supported'))}")
         if not iso.get("supported") and iso.get("reasons"):
             lines.append("Protocol isolation suppressed: " + "; ".join(iso["reasons"]))
+        if iso.get("scope_notes"):
+            lines.append("Protocol isolation scope: " + "; ".join(iso["scope_notes"]))
+        states = [f"{a}={s}" for a, st in (summary.get("arms") or {}).items() if (s := _fmt_tor_state(st))]
+        if states:
+            lines.append("Tor state: " + "; ".join(states))
         lines.append("")
 
         show_ttfb = any(st.get("ttfb_supported") for st in (summary.get("arms") or {}).values())
@@ -1419,7 +1715,7 @@ def format_terminal_report(summary: Dict[str, Any]) -> str:
                 mp95 = _fmt_num(mtm["p95"], "ms", 1) if mtm.get("p95_supported") else "-"
                 lines.append(
                     f"    |- admission={mode:<14s} (n={mst['n']:<2d})           "
-                    f"{_fmt_num(mtm['p50'], 'ms', 1):>9s} {mp95:>9s}"
+                    f"{_fmt_num(mtm['p50'], 'ms', 1):>9s} {mp95:>9s}{_fmt_mode_flags(mst)}"
                 )
             if st.get("warnings"):
                 lines.append(f"    ! warnings ({arm}): " + "; ".join(st["warnings"]))
@@ -1433,6 +1729,8 @@ def format_terminal_report(summary: Dict[str, Any]) -> str:
                     lines.append(f"  {k:<38s}: n_pairs=0 (unpaired; suppressed)")
                 else:
                     conf_s = f" | confounders={','.join(pd['confounders'])}" if pd.get("confounders") else ""
+                    if pd.get("scope_notes"):
+                        conf_s += f" | scope={','.join(pd['scope_notes'])}"
                     lines.append(
                         f"  {k:<38s}: p50={_fmt_signed_ms(dm['p50'])} (n={pd['n_pairs']}, "
                         f"status={pd['claim_label']}){conf_s}"
@@ -1782,6 +2080,8 @@ def _render_paired_html(rows: Sequence[Tuple[str, Dict[str, Any], Optional[float
         mode = pd.get("mode_filter_a")
         sub = context or (f'{mode.replace("_", " ")} only' if mode else "")
         confs = ", ".join(pd.get("confounders") or []) or "none"
+        if pd.get("scope_notes"):
+            confs += "; scope: " + ", ".join(pd["scope_notes"])
         claim_html = f'<td class="code">{_esc(claim)}</td>' if claim else ""
         body.append(
             f'<tr><th>{_esc(name)}<span class="sub">{_esc(sub)}</span></th>'
@@ -1876,7 +2176,7 @@ def _dataplane_strip(summary: Dict[str, Any], arms: Sequence[str]) -> str:
     return _strip(cells)
 
 
-def _workloads_section(workloads: Dict[str, Any], single_arm: bool) -> str:
+def _workloads_section(workloads: Dict[str, Any], single_arm: bool, unit: str = "exit") -> str:
     """One table for every workload; repeated sample-size warnings become one note."""
     stats = [st for w in workloads.values() for st in w["arms"].values()]
     fleets = [st["latency_s_fleet"] for st in stats]
@@ -1921,21 +2221,32 @@ def _workloads_section(workloads: Dict[str, Any], single_arm: bool) -> str:
             tds.append(_td(_fmt_ms_range(pl if one_node else fl)))
             if show_ttfb:
                 tds.append(_td(_fmt_ms((st.get("ttfb_s_fleet") or {}).get("p50"))))
-            tds.append(_td(_fmt_num(_goodput(st), "Mbit/s", 1)))
+            xfer_rate = (st.get("transfer_down_mbps_fleet") or {}).get("p50")
+            xfer_sub = f"post-TTFB {_fmt_num(xfer_rate, 'Mbit/s', 1)}" if xfer_rate is not None else ""
+            if st.get("transfer_excluded_count"):
+                xfer_sub += (", " if xfer_sub else "post-TTFB: ") + f"{st['transfer_excluded_count']} excluded"
+            tds.append(_td(_fmt_num(_goodput(st), "Mbit/s", 1), xfer_sub))
             if show_ret:
                 tds.append(_td(_fmt_retries_short(st.get("retries") or {})))
-            tds.append(f'<td><span class="sub">{_esc(_fmt_modes(st))}</span>{warn_html}</td>')
+            adm_parts = []
+            by_adm = st.get("by_admission_mode") or {}
+            if _has_known_admission(by_adm):
+                for mode, mst in by_adm.items():
+                    if mst.get("n", 0) > 0:
+                        adm_parts.append(f"{mode.replace('_', ' ')} {_fmt_ms(mst['latency_s_fleet'].get('p50'))} (n={mst['n']}){_fmt_mode_flags(mst)}")
+            adm_html = f'<span class="sub">{_esc("; ".join(adm_parts))}</span>' if adm_parts else ""
+            tds.append(f'<td><span class="sub">{_esc(_fmt_modes(st))}</span>{adm_html}{warn_html}</td>')
             trs.append(f'<tr class="{_arm_cls(arm)}">{"".join(tds)}</tr>')
         bodies.append(f'<tbody>{"".join(trs)}</tbody>')
     head = (
         "<tr><th>Workload</th>"
         + ("" if single_arm else "<th>Arm</th>")
         + '<th class="num">Completed</th>'
-        + ("" if one_node else '<th class="num">Nodes</th>')
+        + ("" if one_node else f'<th class="num">{unit.capitalize()}s</th>')
         + '<th class="num">Median</th>'
         + ('<th class="num">p95</th>' if show_p95 else "")
         + ('<th class="num">p99</th>' if show_p99 else "")
-        + f'<th class="num">{"Attempt range" if one_node else "Node range"}</th>'
+        + f'<th class="num">{"Attempt range" if one_node else unit.capitalize() + " range"}</th>'
         + ('<th class="num">First byte</th>' if show_ttfb else "")
         + '<th class="num">Goodput</th>'
         + ('<th class="num">Retries</th>' if show_ret else "")
@@ -1960,26 +2271,36 @@ def _workloads_section(workloads: Dict[str, Any], single_arm: bool) -> str:
     how = [f"Timing: {timing}.", f"Schedule: {schedule}."]
     if labels:
         how.append(f'Rates: {"; ".join(labels)}.')
+    if any((st.get("transfer_down_mbps_fleet") or {}).get("p50") is not None or st.get("transfer_excluded_count")
+           for st in stats):
+        how.append(
+            "Post-TTFB transfer rate is payload / (total_s - ttfb_s), the part after the first byte. It still "
+            "includes congestion control and every hop. Completed downloads under "
+            f"{MIN_TRANSFER_BYTES // 1000} KB, with under {MIN_TRANSFER_WINDOW_S * 1000:.0f} ms after the first "
+            "byte or with no valid first-byte time are excluded and counted."
+        )
     return _section(
         "Workloads",
         "Medians count completed attempts only. "
-        + ("" if one_node else "Each node's median is taken first, then the median across nodes. ")
+        + ("" if one_node else f"Each {unit}'s median is taken first, then the median across {unit}s, for every arm. ")
         + "Failures stay in the completed count and never enter a time.",
-        _sample_note(fleets, "node", [st["latency_s_pooled"]["n"] for st in stats] if one_node else ()),
+        _sample_note(fleets, unit, [st["latency_s_pooled"]["n"] for st in stats] if one_node else ()),
         _table(head, "".join(bodies)),
         "".join(f'<p class="note">{_esc(line)}</p>' for line in how),
     )
 
 
-def _run_accounting_section(funnel: Dict[str, Any], arms: Sequence[str]) -> str:
+def _run_accounting_section(funnel: Dict[str, Any], arms: Sequence[str], unit: str = "node") -> str:
     trs = []
     for a in arms:
         fn = funnel[a]
         nd, sc = fn["nodes"], fn["scored_attempts"]
         boot = nd["bootstrapped"] if nd["bootstrapped"] is not None else "n/a"
+        state_s = _fmt_tor_state(fn)
+        tsm_s = f", state: {state_s}" if state_s else ""
         trs.append(
             f'<tr class="{_arm_cls(a)}"><th class="key">{_esc(_arm_label(a))}'
-            f'<span class="sub">Tor client: {_esc(fn.get("tor_impl") or "unknown")}</span></th>'
+            f'<span class="sub">Tor client: {_esc(fn.get("tor_impl") or "unknown")}{_esc(tsm_s)}</span></th>'
             + _td(nd["selected"], cls="num split")
             + "".join(_td(v) for v in (boot, nd["attempted"], nd["completed"], nd["failed"]))
             + _td(sc["scheduled"], cls="num split")
@@ -1990,15 +2311,38 @@ def _run_accounting_section(funnel: Dict[str, Any], arms: Sequence[str]) -> str:
     node_ths = "".join(f'<th class="num">{t}</th>' for t in ("Started", "Attempted", "Completed", "Failed"))
     att_ths = "".join(f'<th class="num">{t}</th>' for t in ("Attempted", "Completed", "Failed", "Missing"))
     head = (
-        '<tr class="groups"><th></th><th class="split" colspan="5">Nodes</th>'
+        '<tr class="groups"><th></th><th class="split" colspan="5">' + unit.capitalize() + 's</th>'
         '<th class="split" colspan="5">Scored attempts</th><th class="split"></th></tr>'
         f'<tr><th>Arm</th><th class="num split">Selected</th>{node_ths}'
         f'<th class="num split">Scheduled</th>{att_ths}<th class="num split">Client retries</th></tr>'
     )
     return _section(
         "Run accounting",
-        "A node with any failed attempt counts as failed, even if other attempts completed.",
+        f"A {unit} with any failed attempt counts as failed, even if other attempts completed.",
         _table(head, f'<tbody>{"".join(trs)}</tbody>'),
+    )
+
+
+def _observed_exits_section(exits: Dict[str, Any]) -> str:
+    rows = "".join(
+        f'<tr><td class="code">{_esc(gateway)}</td>'
+        + _td(rec["n"])
+        + _td(rec["latency_n"])
+        + _td(_fmt_ms(rec["p50"]))
+        + _td(_fmt_ms_range(dict(rec, n=rec["latency_n"])))
+        + "</tr>"
+        for gateway, rec in exits["by_exit"].items()
+    )
+    head = (
+        '<tr><th>Exit</th><th class="num">Completed requests</th><th class="num">Timed</th>'
+        '<th class="num">Median</th><th class="num">Range</th></tr>'
+    )
+    return _section(
+        "Observed exits",
+        f"Diagnostic only. Of {exits['total_ok']} completed ShadeNet requests, {exits['attributed_ok']} named one "
+        f"exit, {exits['ambiguous_ok']} named several and {exits['unattributed_ok']} named none. The client chose "
+        f"these exits, so this is not a comparison between them. Times cover {exits['latency_workload'] or 'no workload'} only.",
+        _table(head, f"<tbody>{rows}</tbody>") if rows else "",
     )
 
 
@@ -2010,7 +2354,7 @@ def _render_dataplane_html(summary: Dict[str, Any]) -> Tuple[str, List[str]]:
         return "No scored requests in this run", []
     parts = [_dataplane_strip(summary, arms)]
     if workloads:
-        parts.append(_workloads_section(workloads, len(arms) == 1))
+        parts.append(_workloads_section(workloads, len(arms) == 1, summary.get("aggregation_unit", "exit")))
     pair_rows = []
     for wl in workloads.values():
         for pd in (wl.get("paired_diffs_s") or {}).values():
@@ -2019,7 +2363,9 @@ def _render_dataplane_html(summary: Dict[str, Any]) -> Tuple[str, List[str]]:
     if pair_rows:
         parts.append(_render_paired_html(pair_rows))
     parts.extend(_render_admission_blocks_html(summary.get("admission_phases") or {}))
-    parts.append(_run_accounting_section(funnel, arms))
+    if summary.get("observed_exits"):
+        parts.append(_observed_exits_section(summary["observed_exits"]))
+    parts.append(_run_accounting_section(funnel, arms, summary.get("selection_unit", "node")))
     if len(arms) == 1:
         oc = funnel[arms[0]]["scored_attempts"]
         title = f'{oc.get("completed", 0)} of {oc.get("total", 0)} {_arm_label(arms[0])} requests completed'
@@ -2082,6 +2428,12 @@ def _render_phases_html(summary: Dict[str, Any]) -> Tuple[str, List[str]]:
             "Differences here are end to end, not the cost of one layer.</p>"
         )
 
+    if iso.get("scope_notes"):
+        iso_html += (
+            f'<p class="note"><strong>Scope:</strong> {_esc(", ".join(iso["scope_notes"]))}. '
+            "The ticket comparison covers one pinned exit without failover.</p>"
+        )
+
     show_p95 = any(st["total_ms"].get("p95_supported") for st in arms.values())
     show_p99 = any(st["total_ms"].get("p99_supported") for st in arms.values())
     show_ttfb = any(st.get("ttfb_supported") for st in arms.values())
@@ -2093,10 +2445,12 @@ def _render_phases_html(summary: Dict[str, Any]) -> Tuple[str, List[str]]:
         for w in st.get("warnings") or []:
             if not _is_sample_warning(w):
                 shared.setdefault(w, []).append(_arm_label(arm))
+        state_s = _fmt_tor_state(st)
+        state_s = f", state: {state_s}" if state_s else ""
         rng = f'{tm["min"]:.0f} to {tm["max"]:.0f} ms' if tm["n"] else "-"
         trs.append(
             f'<tr class="{_arm_cls(arm)}"><th class="key">{_esc(_arm_label(arm))}'
-            f'<span class="sub">Tor client: {_esc(st.get("tor_impl") or "unknown")}</span></th>'
+            f'<span class="sub">Tor client: {_esc(st.get("tor_impl") or "unknown")}{_esc(state_s)}</span></th>'
             + _td(fn["selected"])
             + _td(fn["attempted"])
             + _outcome_cell(st["outcomes"])
@@ -2410,6 +2764,11 @@ def render_html_report(summary: Dict[str, Any]) -> str:
     ]
     if meta.get("shadenet_version"):
         version.append(f'client {meta["shadenet_version"]}')
+    if meta.get("tor_version"):
+        version.append(f'tor {meta["tor_version"]}')
+    routing = summary.get("routing_mode")
+    if routing and routing not in ("unknown", "not_applicable"):
+        version.append(f'routing {routing}')
     version.append(f'created {_fmt_when(meta.get("created_at"))}')
 
     caveats = meta.get("caveats") or STANDARD_CAVEATS
@@ -2514,6 +2873,7 @@ def generate_report(
         summary = summarize_dataplane(meta, events)
 
     summary['integrity'] = _integrity(run_dir, suite)
+    summary = strip_local_paths(summary)
     if write_files:
         (run_dir / "summary.json").write_text(
             json.dumps(summary, indent=2) + "\n", encoding="utf-8"

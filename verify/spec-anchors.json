@@ -1,0 +1,13 @@
+{
+  "benchmark_invariants.qnt": {
+    "shadebench/core.py": "5459d2389bf417ca57fd44fa4703daa3360bdbe493edc09bfbc19e9e8db4e723",
+    "shadebench/provenance.py": "2e7c14ed8f7874de2f6786b51622ee19d2f1e52c7ba31f8037e51e02690f89ae",
+    "shadebench/report.py": "896b91eaca8a94a32a9747ac7f7c7eb7e3ea932b077c27e59a35c525b5de4d05",
+    "shadebench/stats.py": "35cfcee6ef486609ef018bb51534e5ba9c3c7f6f850c769875d71b952d7994d4",
+    "shadebench/suites/dataplane.py": "8311cff397cdd27031cec521db1c2b97b036269f0cc4e14f59908323a4f7d973",
+    "shadebench/suites/phases.py": "c670392d028031f3dcdc917ce01e49d0aa766602a308df71cfce1678212ea9ab"
+  },
+  "slot_lease.qnt": {
+    "shadebench/slot_state.py": "7c624ecc24979a4a13a74145bdbb3e357ecc3d4aa3751bad4f1f5e9c55a2f80b"
+  }
+}

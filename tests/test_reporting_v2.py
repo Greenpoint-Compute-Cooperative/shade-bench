@@ -407,14 +407,14 @@ class TestPhasesReportV2(unittest.TestCase):
         for rep in range(1, 101):
             events.append({
                 "block": 1, "repeat": rep, "call_index": 0,
-                "arm": "plain_onion", "tor_impl": "arti-6hop-onion",
+                "arm": "plain_onion", "tor_impl": "arti-6hop-onion", "tor_state_mode": "warm",
                 "exit_ip": "203.0.113.42", "schedule": "parallel",
                 "workload": "phase_probe", "scored": True, "outcome": "OK",
                 "curl": {"total_s": 1.0 + rep * 0.001, "ttfb_s": 0.9 + rep * 0.001, "tls_s": 0.2, "http_code": 200},
             })
             events.append({
                 "block": 1, "repeat": rep, "call_index": 0,
-                "arm": "shadenet", "tor_impl": "arti-6hop-onion",
+                "arm": "shadenet", "tor_impl": "arti-6hop-onion", "tor_state_mode": "warm",
                 "exit_ip": "203.0.113.42", "schedule": "parallel",
                 "workload": "phase_probe", "scored": True, "outcome": "OK",
                 "admission_mode": "ticket_spend", "timing_correlation": "verified", "client_retries": 1 if rep == 5 else 0,
@@ -789,17 +789,33 @@ class TestReviewGates(unittest.TestCase):
         meta = dict(arms=['plain_onion', 'shadenet'])
         events = [dict(arm=arm, block=1, repeat=i, call_index=0, schedule='parallel',
                        admission_mode='ticket_spend', timing_correlation='verified', tor_impl='arti',
+                       tor_state_mode='cold', routing_mode='pinned',
                        exit_ip='192.0.2.1', curl=dict(total_s=1), outcome='OK', workload='phase_probe')
                   for i in range(20) for arm in meta['arms']]
         summary = summarize_phases(meta, events)
         self.assertTrue(summary['protocol_isolation']['supported'])
+        # Pinning limits the scope of the claim, so it is disclosed and never dropped
+        ticket = summary['paired_deltas_ms']['shadenet_ticket_over_plain_onion_ms']
+        self.assertEqual((ticket['confounders'], ticket['scope_notes']), ([], ['pinned_no_failover']))
+        self.assertEqual(summary['protocol_isolation']['scope_notes'], ['pinned_no_failover'])
+        for render in (format_terminal_report, render_html_report):
+            self.assertIn('pinned_no_failover', render(summary))
+        self.assertIn('pinned_no_failover',
+                      summary['paired_deltas_ms']['shadenet_over_plain_onion_ms']['confounders'])
         self.assertFalse(summary['paired_deltas_ms']['shadenet_over_plain_onion_ms']['protocol_isolation_supported'])
         self.assertIn('insufficient verified pairs (n < 20)',
                       summarize_phases(meta, events[:-2])['protocol_isolation']['reasons'])
         for key, value in [('exit_ip', None), ('tor_impl', 'unknown'), ('schedule', None),
-                           ('timing_correlation', None), ('admission_mode', 'book_open')]:
+                           ('timing_correlation', None), ('admission_mode', 'book_open'),
+                           ('tor_state_mode', 'warm')]:
             changed = events[:-1] + [dict(events[-1], **{key: value})]
             self.assertFalse(summarize_phases(meta, changed)['protocol_isolation']['supported'])
+        # Equal but unknown state on both arms is not a match
+        for value in ('unknown', None, 'mixed'):
+            changed = [dict(e, tor_state_mode=value) for e in events]
+            iso = summarize_phases(meta, changed)['protocol_isolation']
+            self.assertFalse(iso['supported'])
+            self.assertIn('tor_state_unverified', iso['reasons'])
         books = [dict(e, admission_mode='book_open') for e in events]
         self.assertFalse(summarize_phases(meta, books)['protocol_isolation']['supported'])
 
@@ -837,6 +853,251 @@ class TestReviewGates(unittest.TestCase):
                 for render in (format_terminal_report, render_html_report):
                     self.assertEqual('WARNING: Run integrity' in render(s), not good)
                     self.assertIn('Private Unmasked Provider Snapshot', render(s))
+
+    def test_admission_stratification_transfer_goodput_and_state_confounders(self):
+        # 1. stats.py paired_differences / paired_fleet_differences state confounders
+        evs_a = [
+            {"block": 1, "node_onion": "n1", "repeat": 1, "call_index": 0, "arm": "shadenet",
+             "tor_impl": "arti", "tor_state_mode": "cold", "routing_mode": "pinned",
+             "outcome": "OK", "v": 2.0},
+        ]
+        evs_b = [
+            {"block": 1, "node_onion": "n1", "repeat": 1, "call_index": 0, "arm": "tor",
+             "tor_impl": "c_tor", "tor_state_mode": "warm", "routing_mode": "pinned",
+             "outcome": "OK", "v": 1.0},
+        ]
+        pd = paired_differences(evs_a, evs_b, lambda e: e["v"])
+        pfd = paired_fleet_differences(evs_a, evs_b, lambda e: e["v"])
+        for res in (pd, pfd):
+            self.assertIn("cold_vs_warm_tor_state", res["confounders"])
+            self.assertIn("pinned_no_failover", res["confounders"])
+
+        # Matched warm + canopy emits neither confounder
+        evs_a_clean = [dict(evs_a[0], tor_state_mode="warm", routing_mode="canopy")]
+        evs_b_clean = [dict(evs_b[0], tor_state_mode="warm", routing_mode="canopy")]
+        self.assertEqual(paired_differences(evs_a_clean, evs_b_clean, lambda e: e["v"])["confounders"], [])
+
+        # 2. summarize_dataplane: by_admission_mode + transfer_down_mbps + confounders
+        meta = {
+            "suite": "dataplane",
+            "routing_mode": "pinned",
+            "arms": ["tor", "shadenet"],
+            "nodes": [{"onion": "n1.onion"}],
+        }
+        events = [
+            # fresh_10k: 1 book_open_and_ticket (2.4s) + 2 ticket_spend (0.8s, 1.0s)
+            {"block": 1, "node_onion": "n1.onion", "arm": "tor", "tor_impl": "c_tor",
+             "tor_state_mode": "warm", "routing_mode": "pinned", "workload": "fresh_10k",
+             "scored": True, "repeat": 1, "call_index": 0, "schedule": "parallel",
+             "outcome": "OK", "curl": {"total_s": 0.6, "ttfb_s": 0.55, "http_code": 200, "num_connects": 1}},
+            {"block": 1, "node_onion": "n1.onion", "arm": "shadenet", "tor_impl": "arti",
+             "tor_state_mode": "cold", "routing_mode": "pinned", "workload": "fresh_10k",
+             "scored": True, "repeat": 1, "call_index": 0, "schedule": "parallel",
+             "admission_mode": "book_open_and_ticket", "admission_source": "v075_events",
+             "outcome": "OK", "curl": {"total_s": 2.4, "ttfb_s": 2.3, "http_code": 200, "num_connects": 1}},
+            {"block": 1, "node_onion": "n1.onion", "arm": "shadenet", "tor_impl": "arti",
+             "tor_state_mode": "cold", "routing_mode": "pinned", "workload": "fresh_10k",
+             "scored": True, "repeat": 2, "call_index": 0, "schedule": "parallel",
+             "admission_mode": "ticket_spend", "admission_source": "v075_events",
+             "outcome": "OK", "curl": {"total_s": 0.8, "ttfb_s": 0.75, "http_code": 200, "num_connects": 1}},
+            {"block": 1, "node_onion": "n1.onion", "arm": "shadenet", "tor_impl": "arti",
+             "tor_state_mode": "cold", "routing_mode": "pinned", "workload": "fresh_10k",
+             "scored": True, "repeat": 3, "call_index": 0, "schedule": "parallel",
+             "admission_mode": "ticket_spend", "admission_source": "v075_events",
+             "outcome": "OK", "curl": {"total_s": 1.0, "ttfb_s": 0.95, "http_code": 200, "num_connects": 1}},
+            # dl_1m with separate end-to-end down_mbps and post-TTFB transfer_down_mbps
+            {"block": 1, "node_onion": "n1.onion", "arm": "shadenet", "tor_impl": "arti",
+             "tor_state_mode": "cold", "routing_mode": "pinned", "workload": "dl_1m",
+             "scored": True, "repeat": 1, "call_index": 0, "schedule": "serial_rotating",
+             "admission_mode": "ticket_spend", "admission_source": "v075_events",
+             "outcome": "OK", "down_mbps": 4.0, "transfer_s": 1.0, "transfer_down_mbps": 8.0,
+             "curl": {"total_s": 2.0, "ttfb_s": 1.0, "http_code": 200, "num_connects": 1}},
+        ]
+        summary = summarize_dataplane(meta, events)
+        self.assertEqual(summary["routing_mode"], "pinned")
+        self.assertEqual(summary["funnel"]["tor"]["tor_impl"], "c_tor")
+        self.assertEqual(summary["funnel"]["tor"]["tor_state_mode"], "warm")
+        self.assertEqual(summary["funnel"]["shadenet"]["tor_impl"], "arti")
+        self.assertEqual(summary["funnel"]["shadenet"]["tor_state_mode"], "cold")
+
+        sh_fresh = summary["workloads"]["fresh_10k"]["arms"]["shadenet"]
+        by_adm = sh_fresh["by_admission_mode"]
+        self.assertEqual(set(by_adm.keys()), {"book_open", "ticket_spend", "book_open_and_ticket", "plain_tunnel", "unknown"})
+        self.assertEqual(by_adm["book_open_and_ticket"]["n"], 1)
+        self.assertEqual(by_adm["book_open_and_ticket"]["latency_s_fleet"]["p50"], 2.4)
+        self.assertEqual(by_adm["ticket_spend"]["n"], 2)
+        self.assertEqual(by_adm["ticket_spend"]["latency_s_fleet"]["p50"], 0.9)
+
+        sh_dl = summary["workloads"]["dl_1m"]["arms"]["shadenet"]
+        self.assertEqual(sh_dl["down_mbps_fleet"]["p50"], 4.0)
+        self.assertEqual(sh_dl["transfer_down_mbps_fleet"]["p50"], 8.0)
+        self.assertEqual(sh_dl["transfer_down_mbps_pooled"]["p50"], 8.0)
+
+        pdiff = summary["workloads"]["fresh_10k"]["paired_diffs_s"]["shadenet_over_tor_s"]
+        self.assertIn("cold_vs_warm_tor_state", pdiff["confounders"])
+        self.assertIn("pinned_no_failover", pdiff["confounders"])
+
+        term = format_terminal_report(summary)
+        html_out = render_html_report(summary)
+        self.assertIn("Routing: pinned", term)
+        self.assertIn("post-TTFB xfer", term)
+        self.assertIn("admission=book_open_and_ticket", term)
+        self.assertIn("post-TTFB 8.0 Mbit/s", html_out)
+        self.assertNotIn("\u2014", term)
+        self.assertNotIn("\u2014", html_out)
+
+        # 3. summarize_phases rejects protocol_isolation when cold_vs_warm_tor_state mismatch exists
+        ph_events = []
+        for rep in range(1, 25):
+            ph_events.append({
+                "block": 1, "repeat": rep, "call_index": 0, "arm": "plain_onion",
+                "tor_impl": "arti", "tor_state_mode": "warm", "exit_ip": "203.0.113.42",
+                "schedule": "parallel", "workload": "phase_probe", "scored": True,
+                "outcome": "OK", "curl": {"total_s": 1.0, "ttfb_s": 0.9, "http_code": 200},
+            })
+            ph_events.append({
+                "block": 1, "repeat": rep, "call_index": 0, "arm": "shadenet",
+                "tor_impl": "arti", "tor_state_mode": "cold", "exit_ip": "203.0.113.42",
+                "schedule": "parallel", "workload": "phase_probe", "scored": True,
+                "outcome": "OK", "admission_mode": "ticket_spend", "timing_correlation": "verified",
+                "curl": {"total_s": 1.2, "ttfb_s": 1.1, "http_code": 200},
+            })
+        ph_summary = summarize_phases({"arms": ["plain_onion", "shadenet"], "repeats": 24}, ph_events)
+        self.assertFalse(ph_summary["protocol_isolation"]["supported"])
+        self.assertIn("cold_vs_warm_tor_state", ph_summary["protocol_isolation"]["reasons"])
+
+
+def _ev(arm, block, total_s, repeat=1, **kw):
+    return dict(dict(arm=arm, block=block, repeat=repeat, call_index=0, workload="fresh_10k", scored=True,
+                     schedule="parallel", outcome="OK", curl=dict(total_s=total_s, http_code=200)), **kw)
+
+
+class TestEstimands(unittest.TestCase):
+    ARMS = ("direct", "tor", "shadenet")
+
+    def _events(self, routing, exits):
+        """Three blocks of two repeats. ShadeNet takes 1, 2 and 9 s in blocks 1, 2 and 3."""
+        events = []
+        for block, gateway in enumerate(exits, 1):
+            for repeat in (1, 2):
+                for arm, total in (("direct", 0.1), ("tor", 0.5), ("shadenet", (1, 2, 9)[block - 1])):
+                    shade = arm == "shadenet"
+                    events.append(_ev(
+                        arm, block, total, repeat, routing_mode=routing,
+                        node_onion=gateway if shade or routing == "pinned" else None,
+                        observed_gateway=gateway if shade else None,
+                        observed_gateways=[gateway] if shade and gateway else []))
+        return events
+
+    def test_canopy_groups_every_arm_by_block(self):
+        # Blocks 1 and 2 were served by one exit; grouping by exit would merge them
+        events = self._events("canopy", ["x.onion", "x.onion", "y.onion"])
+        s = summarize_dataplane(dict(arms=self.ARMS, routing_mode="canopy", blocks=3), events)
+        self.assertEqual((s["aggregation_unit"], s["selection_unit"]), ("block", "block"))
+        wl = s["workloads"]["fresh_10k"]
+        self.assertEqual({a: st["latency_s_fleet"]["n"] for a, st in wl["arms"].items()}, dict.fromkeys(self.ARMS, 3))
+        self.assertEqual(wl["arms"]["shadenet"]["latency_s_fleet"]["p50"], 2)
+        self.assertEqual(wl["arms"]["shadenet"]["by_admission_mode"]["unknown"]["latency_s_fleet"]["n"], 3)
+        for pair in wl["paired_diffs_s"].values():
+            self.assertEqual(set(pair["per_node_median_diffs"]), {"block-1", "block-2", "block-3"})
+        self.assertEqual(wl["paired_diffs_s"]["shadenet_over_tor_s"]["fleet_diff"]["p50"], 1.5)
+        self.assertIn("per-block median", format_terminal_report(s))
+        self.assertIn("Block range", render_html_report(s))
+
+    def test_pinned_and_legacy_group_by_exit(self):
+        for routing in ("pinned", None):
+            events = self._events("pinned", ["x.onion", "x.onion", "y.onion"])
+            events = [dict(e, routing_mode=routing) for e in events]
+            s = summarize_dataplane(dict(arms=self.ARMS), events)
+            self.assertEqual(s["routing_mode"], routing or "unknown")
+            self.assertEqual(s["aggregation_unit"], "exit")
+            shade = s["workloads"]["fresh_10k"]["arms"]["shadenet"]["latency_s_fleet"]
+            self.assertEqual((shade["n"], shade["p50"]), (2, 5.25))  # medians 1.5 and 9
+
+    def test_observed_exits(self):
+        events = self._events("canopy", ["x.onion", "x.onion", None])
+        events[-1].update(observed_gateways=["x.onion", "z.onion"], gateway_ambiguous=True)
+        events.append(_ev("shadenet", 1, 50, workload="dl_10m", observed_gateway="x.onion"))
+        events.append(_ev("shadenet", 1, 7, workload="warmup", scored=False, observed_gateway="w.onion"))
+        events.append(_ev("shadenet", 1, None, repeat=3, outcome="TIMEOUT", observed_gateway="x.onion"))
+        s = summarize_dataplane(dict(arms=self.ARMS, routing_mode="canopy", blocks=3), events)
+        exits = s["observed_exits"]
+        self.assertEqual({k: exits[k] for k in ("distinct_count", "attributed_ok", "ambiguous_ok",
+                                                "unattributed_ok", "total_ok")},
+                         dict(distinct_count=1, attributed_ok=5, ambiguous_ok=1, unattributed_ok=1, total_ok=7))
+        # The slow 10 MB download counts in n, but is not mixed into the 10 KB latency
+        self.assertEqual(exits["latency_workload"], "fresh_10k")
+        self.assertEqual(exits["by_exit"], {"x.onion": dict(n=5, latency_n=4, p50=1.5, min=1, max=2)})
+        self.assertIn("Observed exits", render_html_report(s))
+        # Canopy runs always say how much was attributed, even when nothing was
+        blind = summarize_dataplane(dict(arms=["shadenet"], routing_mode="canopy"), [_ev("shadenet", 1, 1)])
+        self.assertEqual((blind["observed_exits"]["unattributed_ok"], blind["observed_exits"]["by_exit"]), (1, {}))
+        plain = summarize_dataplane(dict(arms=["direct"]), [_ev("direct", 1, 1)])
+        self.assertNotIn("observed_exits", plain)
+
+    def test_transfer_metrics_and_exclusions(self):
+        def dl(repeat, **kw):
+            return _ev("direct", 1, 2, repeat, workload="dl_1m", down_mbps=4.0, payload_bytes_down=1_000_000, **kw)
+
+        good = dict(transfer_s=1.0, transfer_down_mbps=8.0)
+        events = [
+            dl(1, **good),
+            dl(2, transfer_s=None, transfer_down_mbps=None, transfer_excluded_reason="invalid_ttfb"),
+            dl(3, transfer_s=0.01, transfer_down_mbps=800.0),  # recorded before the floors existed
+            dict(dl(4, **good), payload_bytes_down=10_000),
+            dl(5, transfer_excluded_reason="below_min_window", outcome="TIMEOUT"),
+        ]
+        s = summarize_dataplane(dict(arms=["direct"]), events)
+        st = s["workloads"]["dl_1m"]["arms"]["direct"]
+        self.assertEqual(st["transfer_excluded_count"], 3)
+        self.assertEqual(st["transfer_excluded_reasons"],
+                         dict(below_min_bytes=1, below_min_window=1, invalid_ttfb=1))
+        for suffix in ("fleet", "pooled"):
+            self.assertEqual(st["transfer_down_mbps_" + suffix]["p50"], 8.0)
+            self.assertEqual(st["transfer_s_" + suffix]["p50"], 1.0)
+        self.assertEqual(st["down_mbps_pooled"]["n"], 4)
+        html_out = render_html_report(s)
+        self.assertIn("3 excluded", html_out)
+        self.assertIn("Post-TTFB transfer rate", html_out)
+        self.assertIn("post-TTFB transfer rate (direct): 3 OK download(s) excluded", format_terminal_report(s))
+        self.assertEqual(html_out, render_html_report(json.loads(json.dumps(s))))
+        for text in ("\u2014", "/" + "home/", "pure link"):
+            self.assertNotIn(text, html_out)
+
+    def test_confounders_come_from_matched_pairs_only(self):
+        def run(shade_states, tor_state):
+            events = [_ev("tor", 1, 1, tor_state_mode=tor_state)]
+            events += [_ev("shadenet", b, 2, tor_state_mode=m) for b, m in enumerate(shade_states, 1)]
+            s = summarize_dataplane(dict(arms=["tor", "shadenet"]), events)
+            return s, s["workloads"]["fresh_10k"]["paired_diffs_s"]["shadenet_over_tor_s"]
+
+        # Block 2 is warm but has no Tor partner, so the one matched pair is clean
+        s, pair = run(["cold", "warm"], "cold")
+        self.assertEqual(s["arms_info"]["shadenet"]["tor_state_mode"], "mixed")
+        self.assertEqual(pair["n_pairs"], 1)
+        self.assertNotIn("cold_vs_warm_tor_state", pair["confounders"])
+        self.assertNotIn("tor_state_unverified", pair["confounders"])
+        self.assertIn("cold_vs_warm_tor_state", run(["warm"], "cold")[1]["confounders"])
+        self.assertIn("tor_state_unverified", run(["cold"], "unknown")[1]["confounders"])
+
+    def test_phases_stratify_every_admission_mode(self):
+        modes = ("book_open", "book_open_and_ticket", "ticket_spend", "plain_tunnel", "unknown")
+        events = [_ev("shadenet", 1, i, i, workload="phase_probe", admission_mode=m) for i, m in enumerate(modes, 1)]
+        events[-1].update(client_retries=1, gateway_ambiguous=True)
+        st = summarize_phases(dict(arms=["shadenet"]), events)["arms"]["shadenet"]
+        self.assertEqual(tuple(st["by_admission_mode"]), modes)
+        unknown = st["by_admission_mode"]["unknown"]
+        self.assertEqual((unknown["n"], unknown["retry_events"], unknown["ambiguous_events"]), (1, 1, 1))
+        self.assertEqual(st["unverified_admission_mode_ok_count"], 1)  # the combined mode is known
+
+    def test_operator_declared_tor_is_labeled(self):
+        event = _ev("tor", 1, 1, tor_impl="c_tor", tor_impl_source="operator_declared",
+                    tor_state_mode="warm", tor_state_source="operator_declared")
+        s = summarize_dataplane(dict(arms=["tor"]), [event])
+        info = s["arms_info"]["tor"]
+        self.assertEqual((info["tor_impl_source"], info["tor_state_source"]), ("operator_declared",) * 2)
+        self.assertFalse(info["tor_impl_verified"])
+        self.assertIn("warm, declared", render_html_report(s))
 
 
 if __name__ == "__main__":

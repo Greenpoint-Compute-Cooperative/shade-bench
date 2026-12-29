@@ -8,11 +8,13 @@ Key methodological invariants:
 - Tail percentiles (`p95`, `p99`) are only reported when sample sizes empirically
   support them (`n >= 20` for p95, `n >= 100` for p99); otherwise they are
   suppressed with explicit small-sample warnings.
-- For multi-node fleet metrics, per-node medians are computed first, then
-  aggregated across nodes so fast or slow individual nodes cannot skew pooled
-  distributions.
+- For fleet metrics, per-unit medians are computed first, then aggregated across
+  units so fast or slow individual units cannot skew pooled distributions. The
+  unit is the exit node by default; canopy runs pass `unit_fn` to use the block
+  for every arm.
 - Cross-arm comparisons use paired differences matched by `(block, repeat, call_index)`
-  with explicit pair counts `n`, never unpaired median subtraction.
+  with explicit pair counts `n`, never unpaired median subtraction. Confounders are
+  counted on those matched pairs, not on whole arms.
 """
 
 from __future__ import annotations
@@ -211,8 +213,12 @@ def fleet_aggregate(
     *,
     min_n_p95: int = MIN_N_P95,
     min_n_p99: int = MIN_N_P99,
+    unit_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
 ) -> Dict[str, Any]:
     """Compute per-node medians over OK events first, then aggregate across nodes.
+
+    `unit_fn` replaces the node as the grouping unit; the `node` names in the result then count
+    those units.
 
     Returns both node-level fleet aggregation and raw pooled OK distribution,
     alongside explicit node attempt/completion/failure counts.
@@ -227,8 +233,11 @@ def fleet_aggregate(
     nodes_attempted: set[str] = set()
     nodes_failed: set[str] = set()
 
+    def unit(ev: Dict[str, Any]) -> str:
+        return unit_fn(ev) if unit_fn else str(ev.get(node_key) or ev.get("node_id") or "single")
+
     for ev in non_obs:
-        node = str(ev.get(node_key) or ev.get("node_id") or "single")
+        node = unit(ev)
         nodes_total.add(node)
         oc = ev.get("outcome")
         if oc != MISSING_OUTCOME:
@@ -241,8 +250,7 @@ def fleet_aggregate(
         if fval is None:
             continue
         all_vals.append(fval)
-        node = str(ev.get(node_key) or ev.get("node_id") or "single")
-        by_node[node].append(fval)
+        by_node[unit(ev)].append(fval)
 
     per_node_medians: Dict[str, float] = {}
     for node, vals in sorted(by_node.items()):
@@ -267,6 +275,106 @@ def fleet_aggregate(
     }
 
 
+ADMISSION_MODES = ("book_open", "book_open_and_ticket", "ticket_spend", "plain_tunnel", "unknown")
+
+
+def _has_retries(ev: Dict[str, Any]) -> bool:
+    val = ev.get("client_retries")
+    return isinstance(val, int) and val > 0
+
+
+def _is_ambiguous(ev: Dict[str, Any]) -> bool:
+    """The event's log window held several gateways, or several admissions of one kind."""
+    books = [b for b in ev.get("session_books_opened") or [] if not b.get("preopened")]
+    seen = (ev.get("observed_gateways"), ev.get("admission_timings"), ev.get("tickets_accepted"), books)
+    return bool(ev.get("gateway_ambiguous")) or any(len(entries or []) > 1 for entries in seen)
+
+
+def stratify_by_admission_mode(
+    events: Sequence[Dict[str, Any]],
+    mode_fn: Callable[[Dict[str, Any]], str],
+    metric_fn: Callable[[Dict[str, Any]], Any],
+    *,
+    node_key: str = "node_onion",
+    digits: int = 4,
+    min_n_p95: int = MIN_N_P95,
+    min_n_p99: int = MIN_N_P99,
+    unit_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
+) -> Dict[str, Any]:
+    """Stratify latency by admission mode so book-open proofs are never blended with ticket spends.
+
+    `retry_events` and `ambiguous_events` say why a window's mode may be unknown.
+    """
+    groups: Dict[str, List[Dict[str, Any]]] = {mode: [] for mode in ADMISSION_MODES}
+    for ev in events:
+        if ev.get("outcome") == OBSERVATION_OUTCOME:
+            continue
+        groups.setdefault(mode_fn(ev), []).append(ev)
+    out: Dict[str, Any] = {}
+    for mode, evs in groups.items():
+        agg = fleet_aggregate(
+            evs, metric_fn, node_key=node_key, digits=digits,
+            min_n_p95=min_n_p95, min_n_p99=min_n_p99, unit_fn=unit_fn,
+        )
+        out[mode] = {
+            "n": agg["pooled"]["n"],
+            "retry_events": sum(1 for e in evs if _has_retries(e)),
+            "ambiguous_events": sum(1 for e in evs if _is_ambiguous(e)),
+            "outcomes": agg["outcomes"],
+            "latency_s_fleet": agg["fleet"],
+            "latency_s_pooled": agg["pooled"],
+        }
+    return out
+
+
+def tor_impl_family(tor_impl: Optional[str]) -> str:
+    s = str(tor_impl or "").strip().lower()
+    if not s or s == "unknown":
+        return "unknown"
+    if s == "none":
+        return "none"
+    if "arti" in s:
+        return "arti"
+    if "c-tor" in s or "c_tor" in s or "ctor" in s:
+        return "c-tor"
+    return s
+
+
+def count_pair_confounders(
+    pairs: Iterable[Tuple[Dict[str, Any], Dict[str, Any]]],
+) -> Dict[str, int]:
+    """Count state, routing and Tor client differences over matched `(event_a, event_b)` pairs."""
+    counts = {
+        "cold_vs_warm_pairs": 0,
+        "tor_state_unverified_pairs": 0,
+        "pinned_pairs": 0,
+        "different_tor_impl_pairs": 0,
+    }
+    for pair in pairs:
+        proxied = [e for e in pair if e.get("arm") != "direct"]
+        if {e.get("tor_state_mode") for e in pair} == {"cold", "warm"}:
+            counts["cold_vs_warm_pairs"] += 1
+        if any(e.get("tor_state_mode") in (None, "", "unknown") for e in proxied):
+            counts["tor_state_unverified_pairs"] += 1
+        if any(e.get("arm") == "shadenet" and e.get("routing_mode") == "pinned" for e in pair):
+            counts["pinned_pairs"] += 1
+        # A direct arm has no Tor client, and an unknown one cannot be compared.
+        families = {tor_impl_family(e.get("tor_impl")) for e in pair}
+        if len(families) == 2 and not families & {"none", "unknown"}:
+            counts["different_tor_impl_pairs"] += 1
+    return counts
+
+
+def pair_state_confounders(counts: Dict[str, int]) -> List[str]:
+    """Confounder names for the counts of `count_pair_confounders`."""
+    names = {
+        "cold_vs_warm_pairs": "cold_vs_warm_tor_state",
+        "tor_state_unverified_pairs": "tor_state_unverified",
+        "pinned_pairs": "pinned_no_failover",
+    }
+    return [name for key, name in names.items() if counts[key] > 0]
+
+
 def _pair_key(
     ev: Dict[str, Any], key_fields: Tuple[str, ...], allow_legacy_keys: bool = False
 ) -> Optional[Tuple[Any, ...]]:
@@ -286,6 +394,69 @@ def _pair_key(
     )
 
 
+_Pair = Tuple[Dict[str, Any], Dict[str, Any], float]
+
+
+def _match_pairs(
+    events_a: Sequence[Dict[str, Any]],
+    events_b: Sequence[Dict[str, Any]],
+    metric_fn: Callable[[Dict[str, Any]], Any],
+    key_fields: Tuple[str, ...],
+    allow_legacy_keys: bool,
+) -> Tuple[List[_Pair], Dict[str, Any]]:
+    """Match OK events one to one by key. Returns [(event_a, event_b, a - b)] and the accounting.
+
+    `unpaired_*` counts every measured OK event outside a pair. `unmatched_*` is the part of it
+    whose key is valid but absent from the other arm; the rest is unkeyed or ambiguous.
+    """
+
+    def index(events: Sequence[Dict[str, Any]]):
+        by_key: Dict[Tuple[Any, ...], List[Tuple[Dict[str, Any], float]]] = defaultdict(list)
+        n_ok = unkeyed = 0
+        for ev in events:
+            if ev.get("outcome") != "OK":
+                continue
+            fval = _finite_float(metric_fn(ev))
+            if fval is None:
+                continue
+            n_ok += 1
+            k = _pair_key(ev, key_fields, allow_legacy_keys)
+            if k is None:
+                unkeyed += 1
+            else:
+                by_key[k].append((ev, fval))
+        return by_key, n_ok, unkeyed
+
+    a_by_key, n_a_ok, unkeyed_a = index(events_a)
+    b_by_key, n_b_ok, unkeyed_b = index(events_b)
+    pairs: List[_Pair] = []
+    ambiguous_keys = 0
+    for k in sorted(a_by_key.keys() & b_by_key.keys(), key=str):
+        if len(a_by_key[k]) != 1 or len(b_by_key[k]) != 1:
+            ambiguous_keys += 1
+            continue
+        (ev_a, va), (ev_b, vb) = a_by_key[k][0], b_by_key[k][0]
+        pairs.append((ev_a, ev_b, va - vb))
+
+    counts = count_pair_confounders((a, b) for a, b, _ in pairs)
+    return pairs, {
+        "basis": "paired_by_block_repeat",
+        "key_fields": list(key_fields),
+        "n_pairs": len(pairs),
+        "n_a_ok": n_a_ok,
+        "n_b_ok": n_b_ok,
+        "unpaired_a": n_a_ok - len(pairs),
+        "unpaired_b": n_b_ok - len(pairs),
+        "unmatched_a": sum(len(v) for k, v in a_by_key.items() if k not in b_by_key),
+        "unmatched_b": sum(len(v) for k, v in b_by_key.items() if k not in a_by_key),
+        "unkeyed_a": unkeyed_a,
+        "unkeyed_b": unkeyed_b,
+        "ambiguous_keys": ambiguous_keys,
+        "pair_confounder_counts": counts,
+        "confounders": pair_state_confounders(counts),
+    }
+
+
 def paired_differences(
     events_a: Sequence[Dict[str, Any]],
     events_b: Sequence[Dict[str, Any]],
@@ -303,73 +474,14 @@ def paired_differences(
     Events without valid pairing keys or with duplicate ambiguous keys are never
     silently paired.
     """
-    matched_rows = {}
-    a_by_key: Dict[Tuple[Any, ...], List[float]] = defaultdict(list)
-    b_by_key: Dict[Tuple[Any, ...], List[float]] = defaultdict(list)
-    n_a_ok = 0
-    n_b_ok = 0
-    unkeyed_a = 0
-    unkeyed_b = 0
-
-    for ev in events_a:
-        if ev.get("outcome") != "OK":
-            continue
-        fval = _finite_float(metric_fn(ev))
-        if fval is None:
-            continue
-        n_a_ok += 1
-        k = _pair_key(ev, key_fields, allow_legacy_keys)
-        if k is None:
-            unkeyed_a += 1
-            continue
-        if on_pair:
-            matched_rows["a", k] = ev
-        a_by_key[k].append(fval)
-
-    for ev in events_b:
-        if ev.get("outcome") != "OK":
-            continue
-        fval = _finite_float(metric_fn(ev))
-        if fval is None:
-            continue
-        n_b_ok += 1
-        k = _pair_key(ev, key_fields, allow_legacy_keys)
-        if k is None:
-            unkeyed_b += 1
-            continue
-        if on_pair:
-            matched_rows["b", k] = ev
-        b_by_key[k].append(fval)
-
-    diffs: List[float] = []
-    ambiguous_keys = 0
-    matched_keys: set[Tuple[Any, ...]] = set()
-    common_keys = set(a_by_key.keys()) & set(b_by_key.keys())
-    for k in sorted(common_keys, key=str):
-        va_list = a_by_key[k]
-        vb_list = b_by_key[k]
-        if len(va_list) != 1 or len(vb_list) != 1:
-            ambiguous_keys += 1
-            continue
-        if on_pair:
-            on_pair(matched_rows["a", k], matched_rows["b", k])
-        matched_keys.add(k)
-        diffs.append(va_list[0] - vb_list[0])
-
-    n_pairs = len(diffs)
+    pairs, info = _match_pairs(events_a, events_b, metric_fn, key_fields, allow_legacy_keys)
+    if on_pair:
+        for ev_a, ev_b, _ in pairs:
+            on_pair(ev_a, ev_b)
     return {
-        "basis": "paired_by_block_repeat",
-        "key_fields": list(key_fields),
-        "n_pairs": n_pairs,
-        "n_a_ok": n_a_ok,
-        "n_b_ok": n_b_ok,
-        "unpaired_a": n_a_ok - n_pairs,
-        "unpaired_b": n_b_ok - n_pairs,
-        "unkeyed_a": unkeyed_a,
-        "unkeyed_b": unkeyed_b,
-        "ambiguous_keys": ambiguous_keys,
+        **info,
         "diff": summarize_values(
-            diffs, digits=digits, min_n_p95=min_n_p95, min_n_p99=min_n_p99
+            [d for _, _, d in pairs], digits=digits, min_n_p95=min_n_p95, min_n_p99=min_n_p99
         ),
     }
 
@@ -385,54 +497,15 @@ def paired_fleet_differences(
     key_fields: Tuple[str, ...] = ("block", "repeat", "call_index"),
     min_n_p95: int = MIN_N_P95,
     min_n_p99: int = MIN_N_P99,
+    unit_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
 ) -> Dict[str, Any]:
-    """Compute paired differences (A - B) grouped by node/block first, then across fleet."""
-    a_by_key: Dict[Tuple[Any, ...], List[Tuple[str, float]]] = defaultdict(list)
-    b_by_key: Dict[Tuple[Any, ...], List[Tuple[str, float]]] = defaultdict(list)
-    n_a_ok = 0
-    n_b_ok = 0
-
-    for ev in events_a:
-        if ev.get("outcome") != "OK":
-            continue
-        fval = _finite_float(metric_fn(ev))
-        if fval is None:
-            continue
-        n_a_ok += 1
-        k = _pair_key(ev, key_fields, allow_legacy_keys)
-        if k is None:
-            continue
-        node = str(ev.get(node_key) or ev.get("block") or "single")
-        a_by_key[k].append((node, fval))
-
-    for ev in events_b:
-        if ev.get("outcome") != "OK":
-            continue
-        fval = _finite_float(metric_fn(ev))
-        if fval is None:
-            continue
-        n_b_ok += 1
-        k = _pair_key(ev, key_fields, allow_legacy_keys)
-        if k is None:
-            continue
-        node = str(ev.get(node_key) or ev.get("block") or "single")
-        b_by_key[k].append((node, fval))
-
-    all_diffs: List[float] = []
+    """Compute paired differences (A - B) grouped by node (or `unit_fn`) first, then across fleet."""
+    pairs, info = _match_pairs(events_a, events_b, metric_fn, key_fields, allow_legacy_keys)
+    all_diffs = [d for _, _, d in pairs]
     diffs_by_node: Dict[str, List[float]] = defaultdict(list)
-    ambiguous_keys = 0
-    common_keys = set(a_by_key.keys()) & set(b_by_key.keys())
-    for k in sorted(common_keys, key=str):
-        va_list = a_by_key[k]
-        vb_list = b_by_key[k]
-        if len(va_list) != 1 or len(vb_list) != 1:
-            ambiguous_keys += 1
-            continue
-        node_a, va = va_list[0]
-        _, vb = vb_list[0]
-        d = va - vb
-        all_diffs.append(d)
-        diffs_by_node[node_a].append(d)
+    for ev_a, _, d in pairs:
+        node = unit_fn(ev_a) if unit_fn else str(ev_a.get(node_key) or ev_a.get("block") or "single")
+        diffs_by_node[node].append(d)
 
     per_node_median_diffs: Dict[str, float] = {}
     for node, ds in sorted(diffs_by_node.items()):
@@ -441,17 +514,9 @@ def paired_fleet_differences(
             per_node_median_diffs[node] = round(med, digits)
 
     fleet_vals = list(per_node_median_diffs.values())
-    n_pairs = len(all_diffs)
     return {
-        "basis": "paired_by_block_repeat",
-        "key_fields": list(key_fields),
-        "n_pairs": n_pairs,
+        **info,
         "n_nodes_paired": len(fleet_vals),
-        "n_a_ok": n_a_ok,
-        "n_b_ok": n_b_ok,
-        "unpaired_a": n_a_ok - n_pairs,
-        "unpaired_b": n_b_ok - n_pairs,
-        "ambiguous_keys": ambiguous_keys,
         "fleet_diff": summarize_values(
             fleet_vals, digits=digits, min_n_p95=min_n_p95, min_n_p99=min_n_p99
         ),

@@ -4,6 +4,7 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import inspect
+import math
 from ..sink import verify_download
 import threading
 from contextlib import ExitStack
@@ -13,7 +14,7 @@ import secrets
 import shutil
 import tempfile
 import time
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ..core import (
     LIVE_BLOCK_MESSAGE,
@@ -22,13 +23,19 @@ from ..core import (
     SlotStateError,
     TorManager,
     _build_proxy_config,
+    arti_state_preexisting,
     classify_attempt,
     discover_canopy_nodes,
+    external_tor_state,
     make_deterministic_payload,
     read_log_slice,
     run_curl_keepalive_series,
     run_curl_single,
+    stray_slot_dirs,
+    tor_impl_source,
     utc_now_iso,
+    verified_shadenet_tor_impl,
+    verified_tor_impl,
 )
 
 DEFAULT_WORKLOADS: Dict[str, Any] = {
@@ -42,12 +49,89 @@ DEFAULT_WORKLOADS: Dict[str, Any] = {
     "fanout_4x100k": {"bytes": 100_000, "concurrency": 4, "rounds": 2, "timeout_s": 90},
 }
 
-ARM_TOR_IMPL = {
-    "direct": "none",
-    "tor": "unknown",
-    "shadenet": "unknown",
-    "plain_onion": "unknown",
-}
+ARMS = ("direct", "tor", "shadenet", "plain_onion")
+ROUTING_MODES = ("canopy", "pinned")
+DEFAULT_BLOCKS = 5
+
+# Validity floor of the post-TTFB transfer rate, payload / (total_s - ttfb_s). A small body can
+# arrive in one buffered read with the first byte, and a very short window is mostly timer noise,
+# so either would give an arbitrary rate.
+MIN_TRANSFER_BYTES = 100_000
+MIN_TRANSFER_WINDOW_S = 0.05
+
+_TOR_FIELDS = ("tor_impl", "tor_impl_source", "tor_state_mode", "tor_state_source")
+
+
+def _unverified_arm_info(arm: str) -> Dict[str, Any]:
+    return dict.fromkeys(_TOR_FIELDS, "none" if arm == "direct" else "unknown")
+
+
+def _tor_fields(info: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: info[k] for k in _TOR_FIELDS}
+
+
+def _is_serial(workload: str) -> bool:
+    return workload.startswith(("dl_", "ul_", "fanout_"))
+
+
+def _rounds(spec: Dict[str, Any]) -> int:
+    return int(spec.get("rounds", spec.get("repeats", 1)))
+
+
+def scheduled_slots(workload: str, spec: Dict[str, Any]) -> List[Tuple[str, int, int]]:
+    """(event workload, repeat, call_index) of every scored row one arm owes in one block.
+
+    A fan-out round is one scored row; its streams are unscored. Reuse of a keep-alive call that
+    never ran is unknown, so those slots use the same name as calls missing from a series.
+    """
+    slots = []
+    for repeat in range(1, _rounds(spec) + 1):
+        if workload == "keepalive_10k":
+            slots += [(f"{workload}_{'unknown' if i else 'first'}", repeat, i) for i in range(int(spec["calls"]))]
+        else:
+            slots.append((workload, repeat, 0))
+    return slots
+
+
+def schedule_meta(blocks: int, arms: Sequence[str], workloads: Dict[str, Any]) -> Dict[str, Any]:
+    """What the run owes, so a checker can derive the scored row count without the events."""
+    by_workload = {k: len(scheduled_slots(k, spec)) for k, spec in workloads.items()}
+    slots = sum(by_workload.values())
+    return dict(scheduled_blocks=blocks, slots_per_block=slots, slots_per_block_by_workload=by_workload,
+                scheduled_scored_rows=blocks * len(arms) * slots)
+
+
+def resolve_routing(
+    routing: Optional[str],
+    onion: Optional[str],
+    mode: str = "quick",
+    node_count: Optional[int] = None,
+    blocks: Optional[int] = None,
+) -> str:
+    """Resolve canopy vs pinned routing mode and reject contradictory CLI flags."""
+    resolved = routing or ("pinned" if onion else "canopy")
+    if resolved not in ROUTING_MODES:
+        raise ValueError(f"unknown routing mode: {resolved}")
+    if any(n is not None and n < 1 for n in (node_count, blocks)):
+        raise ValueError("--nodes and --blocks must be at least 1")
+    if resolved == "canopy":
+        if onion:
+            raise ValueError("--onion pins an exit and cannot be combined with --routing canopy")
+        if mode == "full":
+            raise ValueError("--mode full pins every canopy exit; pass --routing pinned")
+        if node_count is not None and blocks is not None and node_count != blocks:
+            raise ValueError("--nodes and --blocks disagree; in canopy mode both set the block count")
+    elif blocks is not None:
+        raise ValueError("--blocks applies to --routing canopy; use --nodes for pinned exit sampling")
+    return resolved
+
+
+def workload_order(names: Sequence[str], seed: int, block: int, shuffle: bool) -> List[str]:
+    """Deterministic per-block workload order seeded by (seed, block)."""
+    order = list(names)
+    if shuffle:
+        random.Random(f"{seed}:{block}").shuffle(order)
+    return order
 
 
 def _mbps(byte_count: int, seconds: float) -> Optional[float]:
@@ -75,13 +159,18 @@ def run_dataplane(
     allowed_binary_sha256: Optional[Sequence[str]] = None,
     pace_s: float = 0.0,
     quiet: bool = False,
+    routing: Optional[str] = None,
+    blocks: Optional[int] = None,
+    warm_state_dir: Optional[pathlib.Path] = None,
+    shuffle_workloads: bool = False,
 ) -> pathlib.Path:
+    routing_mode = resolve_routing(routing, onion, mode, node_count, blocks)
     workloads = {k: dict(v) for k, v in DEFAULT_WORKLOADS.items()}
     if workloads_override:
         for k, v in workloads_override.items():
             if k in workloads and isinstance(v, dict):
                 workloads[k].update(v)
-    active_wls = list(selected_workloads) if selected_workloads else list(workloads.keys())
+    active_wls = list(dict.fromkeys(selected_workloads or workloads))
     arms_list = list(arms)
 
     writer = RunWriter(run_dir)
@@ -96,9 +185,13 @@ def run_dataplane(
                 make_deterministic_payload(p, int(workloads[wl]["bytes"]))
                 upload_files[wl] = p
 
-        # Determine node list
+        # Determine block plan: canopy (client-selected with failover) vs pinned (per-exit)
         nodes: List[Dict[str, Any]] = []
-        if onion:
+        block_onions: List[Optional[str]] = []
+        if routing_mode == "canopy":
+            n_blocks = blocks or node_count or (DEFAULT_BLOCKS if "shadenet" in arms_list else 1)
+            block_onions = [None] * n_blocks
+        elif onion:
             for item in [x.strip() for x in onion.split(",") if x.strip()]:
                 nodes.append({"onion": item, "version": None, "region": None, "admit": []})
         elif "shadenet" in arms_list:
@@ -117,52 +210,173 @@ def run_dataplane(
                 nodes = list(all_nodes)
                 rng.shuffle(nodes)
             else:
-                want = node_count if node_count is not None else 5
+                want = node_count if node_count is not None else DEFAULT_BLOCKS
                 nodes = rng.sample(all_nodes, min(want, len(all_nodes)))
         else:
             nodes = [{"onion": "local", "version": None, "region": None, "admit": []}]
 
-        if not nodes:
+        if routing_mode == "pinned":
+            block_onions = [n["onion"] for n in nodes]
+        if not block_onions:
             raise ValueError('no benchmark nodes')
-        writer.write_meta(dict(suite='dataplane', mode=mode, arms=arms_list, pace_s=pace_s, target=target,
-                               seed=seed, warm_state=warm_state, nodes=nodes,
-                               shadenet_bin=shadenet_bin,
-                               workloads={k: workloads[k] for k in active_wls}))
+        orders = [
+            workload_order(active_wls, seed, b, shuffle_workloads)
+            for b in range(1, len(block_onions) + 1)
+        ]
+        meta: Dict[str, Any] = dict(
+            suite='dataplane',
+            mode=mode,
+            routing_mode=routing_mode,
+            blocks=len(block_onions),
+            arms=arms_list,
+            pace_s=pace_s,
+            target=target,
+            seed=seed,
+            warm_state=bool(warm_state or warm_state_dir),
+            warm_state_persistent=warm_state_dir is not None,
+            shuffle_workloads=shuffle_workloads,
+            workload_orders=orders,
+            nodes=nodes,
+            shadenet_bin=shadenet_bin,
+            workloads={k: workloads[k] for k in active_wls},
+            **schedule_meta(len(block_onions), arms_list, {k: workloads[k] for k in active_wls}),
+        )
+        writer.write_meta(meta)
         warm_path = None
-        if warm_state:
+        if warm_state_dir is not None:
+            # Caller-owned persistent Arti/cache directory across runs; never auto-deleted.
+            warm_path = pathlib.Path(warm_state_dir).expanduser()
+        elif warm_state:
             warm_path = pathlib.Path(tempfile.mkdtemp(prefix="shadebench-warm-"))
 
             def _cleanup_warm(p: pathlib.Path = warm_path) -> None:
                 # Never delete stray RLN slot state if a client ignored the pinned directory.
-                if (p / "shade-tree" / "rln-slots").exists():
+                if stray_slot_dirs(p):
                     return
                 shutil.rmtree(p, ignore_errors=True)
 
             stack.callback(_cleanup_warm)
-        for block, node in enumerate(nodes, 1):
+        for block, node_onion in enumerate(block_onions, 1):
             with ExitStack() as resources:
-                context = dict(suite='dataplane', block=block, node_onion=node['onion'])
+                context = dict(
+                    suite='dataplane',
+                    block=block,
+                    routing_mode=routing_mode,
+                    node_onion=node_onion,
+                )
+                if routing_mode == 'canopy':
+                    # Every arm is aggregated by block here, whichever exit served it.
+                    context['node_id'] = f'block-{block}'
                 configs, cursor = _configure(resources, writer, context, arms_list,
                                              shadenet_bin, ready_timeout_s, warm_path,
                                              slot_key=slot_key, allow_first_use=allow_first_use,
                                              allowed_binary_sha256=allowed_binary_sha256)
+                _record_arm_info(writer, meta, cursor)
                 _run_block(writer, context, configs, cursor, target,
-                           {k: workloads[k] for k in active_wls}, upload_files,
+                           {k: workloads[k] for k in orders[block - 1]}, upload_files,
                            quiet, run_curl_single, pace_s)
     return run_dir
 
 
+def _record_arm_info(writer, meta, cursor):
+    """Persist per-arm Tor implementation, state, and versions into meta.json.
+
+    Tor state is kept per block. The per-arm value is `mixed` when blocks differ, so a later warm
+    block never hides an earlier cold one.
+    """
+    for arm, info in (cursor.get('arm_info') or {}).items():
+        for key in ('tor_impl', 'tor_impl_source'):
+            known = meta.setdefault(key + '_by_arm', {})
+            if arm not in known or info[key] != 'unknown':
+                known[arm] = info[key]
+        history = meta.setdefault('tor_state_by_block', {}).setdefault(arm, [])
+        history.append({'block': cursor.get('block'), 'tor_state_mode': info['tor_state_mode'],
+                        'tor_state_source': info['tor_state_source']})
+        for key in ('tor_state_mode', 'tor_state_source'):
+            values = {h[key] for h in history}
+            meta.setdefault(key + '_by_arm', {})[arm] = values.pop() if len(values) == 1 else 'mixed'
+        for key in ('tor_version', 'shadenet_version'):
+            if info.get(key):
+                meta[key] = info[key]
+    writer.write_meta(meta)
+
+
 def _base(context, arm, workload, repeat=0, index=0):
     return dict(context, timestamp=utc_now_iso(), arm=arm, workload=workload,
-                tor_impl=ARM_TOR_IMPL[arm], repeat=repeat, call_index=index,
+                **_unverified_arm_info(arm), observed_gateway=None, observed_gateways=[],
+                gateway_ambiguous=False,
+                repeat=repeat, call_index=index,
                 scored=False, node_version=None, exit_ip=None, remote_ip=None,
                 curl_peer_ip=None, destination_ip=None, reuse_mode='unknown',
                 payload_bytes_down=None, payload_bytes_up=None, down_mbps=None,
+                transfer_s=None, transfer_down_mbps=None, transfer_excluded_reason=None,
                 up_mbps=None, curl={'total_s': None}, target_url=None,
                 error='', refusal_reason=None, block_kind=None,
                 admission_mode='unknown' if arm == 'shadenet' else 'not_applicable',
-                admission_timings=[], timing_scope=None, admission_phases=None,
-                node_timing=None, client_retries=None)
+                admission_source=None, admission_timings=[], timing_scope=None,
+                admission_phases=None, node_timing=None, client_retries=None)
+
+
+def _serving_gateways(parsed):
+    """Distinct gateway onions (without port) in every kind of admission event of a log window."""
+    entries = [*(parsed.get('tickets_accepted') or []), *(parsed.get('admission_timings') or []),
+               *_request_books(parsed)]
+    return list(dict.fromkeys(str(e['gateway']).rsplit(':', 1)[0] for e in entries if e.get('gateway')))
+
+
+def _request_books(parsed):
+    return [b for b in parsed.get('session_books_opened') or [] if not b.get('preopened')]
+
+
+def _set_gateways(event, gateways):
+    """List every gateway seen; name one as the serving exit only when it was the only one."""
+    gateway = gateways[0] if len(gateways) == 1 else None
+    event.update(observed_gateways=list(gateways), observed_gateway=gateway,
+                 gateway_ambiguous=len(gateways) > 1)
+    if event.get('routing_mode') == 'canopy':
+        event['node_onion'] = gateway
+
+
+def _share_gateway(events, window, parsed):
+    """Propagate observed gateway to series events only when one exit clearly served them."""
+    if window.get('gateway_ambiguous'):
+        for event in events:
+            if event.get('outcome') == 'OK':
+                _set_gateways(event, window['observed_gateways'])
+        return
+    gateway = window.get('observed_gateway')
+    opened = sum(1 for e in events if ((e.get('curl') or {}).get('num_connects') or 0) > 0)
+    if (
+        gateway
+        and opened
+        and not parsed.get('client_retries')
+        and len(parsed.get('tickets_accepted') or []) >= opened
+    ):
+        for event in events:
+            if event.get('outcome') == 'OK':
+                _set_gateways(event, [gateway])
+
+
+def _window_admission_mode(parsed):
+    """Return (admission_mode, admission_source) for a window that holds one request.
+
+    Retries, several gateways or several admissions of one kind cannot be tied to the request, so
+    they stay unknown.
+    """
+    unknown = ('unknown', None)
+    if parsed.get('client_retries') or len(_serving_gateways(parsed)) > 1:
+        return unknown
+    timings = parsed.get('admission_timings') or []
+    if timings:
+        kind = timings[0].get('kind')
+        if len(timings) > 1 or not kind:
+            return unknown
+        return {'session': 'book_open', 'ticket': 'ticket_spend',
+                'tunnel': 'plain_tunnel'}.get(kind, kind), 'admission_timing'
+    # v0.7.5 emits session book opened / ticket accepted rather than PR #532 admission timing.
+    counts = len(_request_books(parsed)), len(parsed.get('tickets_accepted') or [])
+    mode = {(1, 0): 'book_open', (0, 1): 'ticket_spend', (1, 1): 'book_open_and_ticket'}.get(counts)
+    return (mode, 'v075_events') if mode else unknown
 
 
 def _window(event, parsed, scope):
@@ -179,6 +393,7 @@ def _window(event, parsed, scope):
     event['queue_waits'] = list(queue_waits) if isinstance(queue_waits, list) else []
     event['queued_tunnel_count'] = max(event.get('queued_tunnel_count', 0), int(queued), len(event['queue_waits']))
     event['budget_held'] = bool(event.get('budget_held') or event['queued_tunnel_count'] > 0 or event['queue_waits'])
+    _set_gateways(event, _serving_gateways(parsed))
     timings = parsed.get('admission_timings') or []
     event.update(admission_timings=timings, timing_scope=scope,
                  timing_correlation='unverified', client_retries=parsed.get('client_retries'),
@@ -187,25 +402,31 @@ def _window(event, parsed, scope):
                  tickets_accepted=parsed.get('tickets_accepted', []),
                  refusal_count=len(parsed.get('node_refused') or []),
                  rpc_error_count=len(parsed.get('rpc_errors') or []))
-    if scope == 'single_window' and len(timings) == 1 and not parsed.get('client_retries'):
-        kind = timings[0].get('kind')
-        event['admission_mode'] = {'session': 'book_open', 'ticket': 'ticket_spend'}.get(kind, kind or 'unknown')
+    if scope == 'single_window':
+        event['admission_mode'], event['admission_source'] = _window_admission_mode(parsed)
 
 
 def _configure(stack, writer, context, arms, binary, timeout, warm=None,
                plain=None, client_cls=None, tor_cls=None,
                slot_key=None, allow_first_use=False, allowed_binary_sha256=None):
-    if not arms or len(set(arms)) != len(arms) or set(arms) - ARM_TOR_IMPL.keys():
+    if not arms or len(set(arms)) != len(arms) or set(arms) - set(ARMS):
         raise ValueError('invalid arms')
     path = writer.client_log_path
     offset = path.stat().st_size if path.exists() else 0
-    cursor = {'offset': offset}
+    arm_info = {arm: _unverified_arm_info(arm) for arm in arms}
+    bootstrap_failed = {}
+    cursor = {'offset': offset, 'arm_info': arm_info, 'block': context.get('block'),
+              'bootstrap_failed': bootstrap_failed}
 
     def drain_tail():
         _, parsed = read_log_slice(path, cursor['offset'], final=True)
-        if parsed.get('admission_timings'):
+        if any(parsed.get(k) for k in ('admission_timings', 'session_books_opened', 'tickets_accepted')):
             tail = _base(context, 'shadenet', 'admission_window')
-            tail.update(outcome='OBSERVATION', source_workload=None)
+            tail.update(
+                outcome='OBSERVATION',
+                source_workload=None,
+                **_tor_fields(arm_info['shadenet']),
+            )
             _window(tail, parsed, 'shutdown_window')
             writer.write_event(tail)
 
@@ -221,6 +442,13 @@ def _configure(stack, writer, context, arms, binary, timeout, warm=None,
             continue
         event = _base(context, arm, 'client_bootstrap')
         client = None
+        manager = None
+        info = arm_info[arm]
+        if arm == 'shadenet':
+            # Read before the launch: only a bootstrap that already succeeded here makes it warm.
+            preexisting = arti_state_preexisting(warm)
+            info.update(tor_state_mode='warm' if preexisting else 'cold', tor_state_source='observed')
+            event['tor_state_preexisting'] = preexisting
         start = time.monotonic()
         try:
             if arm == 'tor':
@@ -243,10 +471,10 @@ def _configure(stack, writer, context, arms, binary, timeout, warm=None,
                 client = (client_cls or ShadeNetClient)(**client_kwargs)
                 stack.callback(drain_tail)
                 stack.callback(client.stop)
-                addr, _ = client.start(onion=context['node_onion'], no_warm=False)
+                addr, _ = client.start(onion=context.get('node_onion'), no_warm=False)
                 configs[arm] = _build_proxy_config(arm, shadenet_listen=addr,
                                                   shadenet_token=client.proxy_token())
-                event.update(ready_ms=client.ready_ms, shadenet_version=client.version)
+                event.update(ready_ms=client.ready_ms)
             event['outcome'] = 'OK'
         except SlotStateError:
             raise
@@ -255,11 +483,32 @@ def _configure(stack, writer, context, arms, binary, timeout, warm=None,
                 raise
             configs.pop(arm, None)
             event.update(outcome='TRANSPORT_ERR', error=type(exc).__name__)
+            bootstrap_failed[arm] = type(exc).__name__
         event['bootstrap_s'] = time.monotonic() - start
+        if arm == 'tor' and manager is not None:
+            external = manager.external is True
+            launched = not external and event['outcome'] == 'OK'
+            tor_ver = getattr(manager, 'tor_version', None)
+            impl = verified_tor_impl(tor_ver, launched=launched)
+            state, state_source = external_tor_state() if external else ('cold', 'observed')
+            info.update(
+                tor_state_mode=state,
+                tor_state_source=state_source,
+                tor_version=tor_ver,
+                tor_impl=impl,
+                tor_impl_source=tor_impl_source(impl, launched),
+            )
+            event.update(tor_version=tor_ver)
         if arm == 'shadenet':
             event['tor_ready'] = getattr(client, 'tor_ready', None)
             offset, parsed = read_log_slice(path, offset)
             _window(event, parsed, 'bootstrap_window')
+            sh_ver = getattr(client, 'version', None)
+            impl = verified_shadenet_tor_impl(sh_ver, bool(parsed.get('arti_bootstrapped')))
+            info.update(shadenet_version=sh_ver, tor_impl=impl,
+                        tor_impl_source=tor_impl_source(impl, launched=True))
+            event.update(shadenet_version=sh_ver)
+        event.update(_tor_fields(info))
         writer.write_event(event)
     cursor['offset'] = offset
     return configs, cursor
@@ -276,6 +525,21 @@ def _ack(body, expected):
         return False
     return (isinstance(doc, dict) and doc.get('ok') is True
             and type(doc.get('bytes_received')) is int and doc['bytes_received'] == expected)
+
+
+def _transfer_window(byte_count, total_s, ttfb_s):
+    """Return (transfer_s, excluded_reason) for the post-TTFB part of an OK download."""
+    if byte_count < MIN_TRANSFER_BYTES:
+        return None, 'below_min_bytes'
+    for value in (total_s, ttfb_s):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            return None, 'invalid_ttfb'
+    if ttfb_s <= 0 or total_s <= ttfb_s:
+        return None, 'invalid_ttfb'
+    window = round(total_s - ttfb_s, 6)  # curl reports microseconds
+    if window < MIN_TRANSFER_WINDOW_S:
+        return None, 'below_min_window'
+    return window, None
 
 
 def _transfer(event, url, result, expected, upload=False):
@@ -321,6 +585,10 @@ def _transfer(event, url, result, expected, upload=False):
             curl[f'speed_{direction}_bps'] = 8 * m[key]
     if oc == 'OK' and curl['total_s']:
         event['up_mbps' if upload else 'down_mbps'] = _mbps(count, curl['total_s'])
+    if oc == 'OK' and not upload:
+        window, reason = _transfer_window(count, curl['total_s'], curl['ttfb_s'])
+        event.update(transfer_s=window, transfer_excluded_reason=reason,
+                     transfer_down_mbps=None if window is None else _mbps(count, window))
     if type(m.get('num_connects')) is int and m['num_connects'] > 0:
         event['reuse_mode'] = 'new_connection'
     elif type(m.get('num_connects')) is int and m['num_connects'] == 0 and event['call_index'] and event['workload'].startswith('keepalive') and m['http_code']:
@@ -422,8 +690,26 @@ def _measure(context, arm, cfg, base, workload, spec, repeat, upload, single, ba
     return start, time.monotonic(), events
 
 
+def _write_missing(writer, context, arm, workloads, reason, info, quiet):
+    """Record every scored slot of an arm that cannot run, so it stays in the denominator."""
+    for name, spec in workloads.items():
+        for label, repeat, index in scheduled_slots(name, spec):
+            event = _base(context, arm, label, repeat, index)
+            event.update(_tor_fields(info) if info else {})
+            event.update(outcome='MISSING', scored=True, error=reason, error_detail=reason,
+                         expected_bytes=int(spec['bytes']), first_request=False,
+                         schedule='serial_rotating' if _is_serial(name) else 'parallel')
+            writer.write_event(event)
+    if not quiet:
+        print(arm, 'scored slots recorded as MISSING:', reason, flush=True)
+
+
 def _run_block(writer, context, configs, cursor, target, workloads, uploads, quiet, single, pace_s=0.0):
     arms = list(configs)
+    state = cursor if isinstance(cursor, dict) else {}
+    arm_info = state.get('arm_info', {})
+    for arm, cause in state.get('bootstrap_failed', {}).items():
+        _write_missing(writer, context, arm, workloads, f'bootstrap_failed: {cause}', arm_info.get(arm), quiet)
     if not arms:
         return
     warm = dict(bytes=10_000, timeout_s=60, repeats=1)
@@ -433,8 +719,8 @@ def _run_block(writer, context, configs, cursor, target, workloads, uploads, qui
         for name, spec in [('warmup', warm), *workloads.items()]:
             if not arms:
                 break
-            serial = name.startswith(('dl_', 'ul_', 'fanout_'))
-            for i in range(int(spec.get('rounds', spec.get('repeats', 1)))):
+            serial = _is_serial(name)
+            for i in range(_rounds(spec)):
                 if pace_s > 0 and name != 'warmup':
                     time.sleep(pace_s)
                 repeat = 0 if name == 'warmup' else i+1
@@ -465,13 +751,18 @@ def _run_block(writer, context, configs, cursor, target, workloads, uploads, qui
                         elif name.startswith('fanout_'):
                             scope = 'round_window'
                         _window(events[-1], parsed, scope)
+                        if scope == 'series_window':
+                            _share_gateway(events[:-1], events[-1], parsed)
                         if events[-1].get('queued_tunnel_count'):
                             for stream in events[:-1]:
                                 stream['queued_window'] = True
-                    if name == 'warmup' and events[0]['outcome'] != 'OK':
+                    warmup_failed = name == 'warmup' and events[0]['outcome'] != 'OK'
+                    if warmup_failed:
                         arms.remove(arm)
                         events[0].update(warmup_failed=True, note='Scoring skipped for this arm and block')
                     for event in events:
+                        if arm in arm_info:
+                            event.update(_tor_fields(arm_info[arm]))
                         event.update(schedule='serial_rotating' if serial else 'parallel',
                                      arm_position=position, started_monotonic_s=start,
                                      ended_monotonic_s=end, start_skew_s=max(starts)-min(starts),
@@ -479,3 +770,6 @@ def _run_block(writer, context, configs, cursor, target, workloads, uploads, qui
                         writer.write_event(event)
                         if not quiet:
                             print(arm, event['workload'], repeat, event['outcome'], flush=True)
+                    if warmup_failed:
+                        _write_missing(writer, context, arm, workloads,
+                                       f"warmup_failed: {events[0]['outcome']}", arm_info.get(arm), quiet)
