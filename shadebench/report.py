@@ -27,6 +27,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from . import OUTCOMES, STANDARD_CAVEATS
 from .provenance import sha256_file
 from .stats import (
+    MIN_N_P95,
+    MIN_N_P99,
+    MIN_N_SMALL_SAMPLE,
     MISSING_OUTCOME,
     OBSERVATION_OUTCOME,
     fleet_aggregate,
@@ -1509,95 +1512,245 @@ def format_terminal_report(summary: Dict[str, Any]) -> str:
 
 _HTML_CSS = """
 :root {
-  --bg: #0c0f12;
-  --panel: #13181e;
-  --border: #242d38;
-  --text: #e6edf3;
-  --muted: #8b98a8;
-  --accent: #58c4dc;
-  --ok: #3fb950;
-  --warn: #d29922;
-  --bad: #f85149;
+  --understory: #07100c;
+  --lichen: #e3e9dd;
+  --muted: #a3ab9f;
+  --leaf: #93a486;
+  --pulse: #e2be67;
+  --rust: #d98a6c;
+  --line: rgba(147, 164, 134, 0.20);
+  --line-strong: rgba(147, 164, 134, 0.32);
+  --display: Optima, Candara, "Noto Sans", "Avenir Next", sans-serif;
+  --sans: "Avenir Next", Avenir, "Helvetica Neue", Helvetica, Arial, sans-serif;
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
 }
-* { box-sizing: border-box; }
+*, *::before, *::after { box-sizing: border-box; }
+html { color: var(--lichen); background: var(--understory); text-rendering: optimizeLegibility; }
 body {
-  margin: 0; padding: 32px 24px 64px;
-  background: var(--bg); color: var(--text);
-  font-family: var(--sans); line-height: 1.5;
+  min-height: 100vh; margin: 0; font: 16px/1.55 var(--sans);
+  background: radial-gradient(circle at 78% 18%, rgba(83, 107, 84, 0.10), transparent 29rem), var(--understory);
 }
-.wrap { max-width: 1180px; margin: 0 auto; }
-header { border-bottom: 1px solid var(--border); padding-bottom: 18px; margin-bottom: 28px; }
-h1 { font-size: 22px; margin: 0 0 6px; font-weight: 600; letter-spacing: -0.01em; }
-h2 { font-size: 16px; margin: 20px 0 10px; font-weight: 600; color: var(--text); }
-.meta { font-family: var(--mono); font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 14px; }
-.card {
-  background: var(--panel); border: 1px solid var(--border);
-  border-radius: 6px; padding: 16px 18px; margin-bottom: 18px;
+::selection { color: var(--understory); background: var(--pulse); }
+:focus-visible { outline: 2px solid var(--pulse); outline-offset: 4px; }
+.page { width: min(74rem, calc(100vw - 3rem)); margin: 0 auto; padding: 3rem 0 5rem; }
+.kicker { margin: 0 0 1.1rem; color: var(--muted); font-size: .86rem; }
+h1 {
+  max-width: 22ch; margin: 0 0 1rem; font: 400 clamp(2.1rem, 5vw, 3.6rem)/1.05 var(--display);
+  letter-spacing: -.03em; text-wrap: balance;
 }
-.desc { font-size: 13px; color: var(--muted); margin: 0 0 12px; }
-.warn-box {
-  background: rgba(210,153,34,0.08); border: 1px solid rgba(210,153,34,0.35);
-  color: #e3b341; border-radius: 5px; padding: 8px 12px; font-size: 12.5px; margin: 8px 0 12px;
+.lede { max-width: 46rem; margin: 0 0 2.25rem; color: var(--muted); }
+h2 { margin: 0; font: 400 1.5rem/1.2 var(--display); letter-spacing: -.02em; }
+h3 { margin: 0; font-size: 1rem; font-weight: 600; }
+section.block { margin-top: 3.5rem; }
+.lede, .desc, .note, .caveats li { text-wrap: pretty; }
+.desc, .note { max-width: 50rem; margin: .5rem 0 0; color: var(--muted); font-size: .9rem; }
+.note strong { color: var(--lichen); font-weight: 600; }
+.alert {
+  margin: 0 0 2rem; padding: .9rem 0 .9rem 1.1rem; border-left: 2px solid var(--rust);
+  color: var(--rust); overflow-wrap: anywhere;
 }
-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-th, td { text-align: left; padding: 7px 9px; border-bottom: 1px solid var(--border); vertical-align: top; }
-th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); font-weight: 600; }
-td.num, th.num { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; }
-.mono { font-family: var(--mono); font-size: 11.5px; }
-.pill {
-  display: inline-block; padding: 1px 7px; border-radius: 999px;
-  font-family: var(--mono); font-size: 11px; border: 1px solid var(--border);
+.stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border: 1px solid rgba(147,164,134,.28); border-radius: .45rem; }
+.stats.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.stat { padding: 1.3rem 1.4rem; }
+.stat + .stat { border-left: 1px solid rgba(147,164,134,.28); }
+.stat p { margin: .1rem 0 .8rem; color: var(--muted); font-size: .84rem; }
+.stat dl { margin: 0; }
+.row { display: flex; justify-content: space-between; align-items: baseline; gap: .8rem; padding: .5rem 0; border-top: 1px solid var(--line); }
+.row dt { color: var(--muted); font-size: .92rem; }
+.row dd { margin: 0; font-size: 1.12rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.row small { color: var(--muted); font-size: .78rem; }
+.stats.four .row dd { font-size: 1rem; }
+.shadenet dt, .shadenet dd, td.gold, .shadenet .key { color: var(--pulse); }
+.scroll { margin-top: 1.2rem; overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: .92rem; }
+th, td { padding: .72rem 1.1rem .72rem 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+th:last-child, td:last-child { padding-right: 0; }
+thead th { color: var(--muted); font-size: .8rem; font-weight: 400; vertical-align: bottom; border-color: var(--line-strong); }
+thead tr.groups th { padding-bottom: .2rem; border-bottom: 0; color: var(--lichen); font-size: .86rem; }
+tbody th { font-weight: 600; }
+.num { text-align: right; font-family: var(--mono); font-size: .88rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+thead th.num { font-family: var(--sans); font-size: .8rem; }
+.num + th:not(.num), .num + td:not(.num) { padding-left: 1.2rem; }
+th.split, td.split { border-left: 1px solid var(--line-strong); padding-left: 1.1rem; }
+.sub { display: block; margin-top: .1rem; color: var(--muted); font: 400 .78rem/1.45 var(--sans); }
+.code { color: var(--muted); font-family: var(--mono); font-size: .78rem; overflow-wrap: anywhere; }
+.warn { color: var(--rust); }
+.matrix td, .matrix tbody th { padding-top: .55rem; padding-bottom: .55rem; }
+.matrix tbody th { width: 17%; font-weight: 400; }
+.pct { display: inline-block; min-width: 3.1rem; font: 600 1.02rem/1.4 var(--mono); font-variant-numeric: tabular-nums; }
+.cnt { color: var(--muted); font: .8rem/1.4 var(--mono); font-variant-numeric: tabular-nums; }
+.tag { display: block; color: var(--muted); font-size: .78rem; line-height: 1.4; }
+.hi .pct { color: var(--lichen); }
+.mid .pct { color: var(--leaf); }
+.lo .pct { color: var(--rust); }
+.caveats { max-width: 50rem; margin: .8rem 0 0; padding: 0; list-style: none; color: var(--muted); font-size: .9rem; }
+.caveats li { padding: .6rem 0; border-top: 1px solid var(--line); }
+.files { margin: 1rem 0 0; }
+a { color: inherit; text-decoration: underline; text-decoration-color: var(--pulse); text-underline-offset: .2em; }
+a:hover { color: var(--pulse); }
+.files a { display: inline-block; margin: 0 1.5rem .4rem 0; }
+.run { margin: .8rem 0 0; color: var(--muted); font-size: .84rem; overflow-wrap: anywhere; }
+@media (max-width: 1000px) {
+  .stats.four { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stats.four .stat:nth-child(3) { border-left: 0; }
+  .stats.four .stat:nth-child(n+3) { border-top: 1px solid rgba(147,164,134,.28); }
 }
-.pill.ok { color: var(--ok); border-color: rgba(63,185,80,0.35); }
-.pill.warn { color: var(--warn); border-color: rgba(210,153,34,0.35); }
-.pill.bad { color: var(--bad); border-color: rgba(248,81,73,0.35); }
-.bar-track { background: #1d252e; height: 8px; border-radius: 4px; overflow: hidden; min-width: 80px; }
-.bar-fill { background: var(--accent); height: 100%; border-radius: 4px; }
-.caveats { font-size: 12.5px; color: var(--muted); padding-left: 18px; }
-.caveats li { margin-bottom: 6px; }
-footer { margin-top: 36px; padding-top: 14px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); font-family: var(--mono); }
+@media (max-width: 720px) {
+  .stats, .stats.four { grid-template-columns: minmax(0, 1fr); }
+  .stat + .stat { border-left: 0; border-top: 1px solid rgba(147,164,134,.28); }
+  .scroll table { min-width: 44rem; }
+}
 """
 
+_SITE_NAMES = {
+    "bestbuy": "Best Buy",
+    "chatgpt": "ChatGPT",
+    "linkedin": "LinkedIn",
+    "nytimes": "NYTimes",
+    "stackoverflow": "Stack Overflow",
+    "youtube": "YouTube",
+}
+_CLASS_NAMES = {"isp": "ISP"}
+# Per-provider rows stay readable in a summary cell up to this many providers.
+_MAX_STRIP_ROWS = 5
 
-def _pill_for_outcome(oc: Dict[str, Any]) -> str:
-    txt = html.escape(_fmt_outcomes_short(oc))
-    rate = oc.get("ok_rate")
-    if rate is None:
-        cls = "warn"
-    elif rate >= 0.95:
-        cls = "ok"
-    elif rate >= 0.5:
-        cls = "warn"
+
+def _esc(val: Any) -> str:
+    return html.escape(str(val))
+
+
+def _arm_label(arm: str) -> str:
+    return ARM_LABELS.get(arm, arm)
+
+
+def _arm_cls(arm: str) -> str:
+    return "shadenet" if arm == "shadenet" else ""
+
+
+def _plural(n: int, word: str) -> str:
+    return f"{n} {word}" if n == 1 else f"{n} {word}s"
+
+
+def _join_names(names: Sequence[str]) -> str:
+    names = list(names)
+    if len(names) < 2:
+        return "".join(names)
+    return ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def _fmt_when(ts: Any) -> str:
+    s = str(ts or "")
+    if len(s) >= 16 and s[10] == "T" and s.endswith("Z"):
+        return f"{s[:10]} {s[11:16]} UTC"
+    return s or "unknown time"
+
+
+def _fmt_span(vals: Sequence[float], unit: str, digits: int = 2) -> str:
+    if not vals:
+        return "-"
+    lo, hi = f"{min(vals):.{digits}f}", f"{max(vals):.{digits}f}"
+    return f"{lo} {unit}" if lo == hi else f"{lo} to {hi} {unit}"
+
+
+def _fmt_ms_range(st: Dict[str, Any]) -> str:
+    if not st.get("n"):
+        return "-"
+    lo, hi = _fmt_ms(st["min"]), _fmt_ms(st["max"])
+    if lo == hi:
+        return lo
+    lo_v, lo_u = lo.split(" ")
+    return f"{lo_v} to {hi}" if hi.endswith(" " + lo_u) else f"{lo} to {hi}"
+
+
+def _td(val: Any, sub: str = "", cls: str = "num") -> str:
+    sub_html = f'<span class="sub">{_esc(sub)}</span>' if sub else ""
+    return f'<td class="{cls}">{_esc(val)}{sub_html}</td>'
+
+
+def _table(head: str, body: str, cls: str = "") -> str:
+    return f'<div class="scroll"><table class="{cls}"><thead>{head}</thead>{body}</table></div>'
+
+
+def _section(title: str, desc: str, *content: str) -> str:
+    desc_html = f'<p class="desc">{_esc(desc)}</p>' if desc else ""
+    return f'<section class="block"><h2>{_esc(title)}</h2>{desc_html}{"".join(content)}</section>'
+
+
+def _strip(cells: Sequence[Tuple[str, str, List[Tuple[str, str, str, str]]]]) -> str:
+    """Hairline summary strip. Each cell is (title, note, [(label, value, small, css_class)])."""
+    out = []
+    for title, note, rows in cells:
+        rows_html = "".join(
+            f'<div class="row {cls}"><dt>{_esc(label)}</dt><dd>{_esc(value)}'
+            + (f" <small>{_esc(small)}</small>" if small else "")
+            + "</dd></div>"
+            for label, value, small, cls in rows
+        )
+        out.append(f'<div class="stat"><h3>{_esc(title)}</h3><p>{_esc(note)}</p><dl>{rows_html}</dl></div>')
+    return f'<div class="stats{" four" if len(cells) == 4 else ""}">{"".join(out)}</div>'
+
+
+def _fmt_modes(st: Dict[str, Any]) -> str:
+    def show(counts: Dict[str, int]) -> str:
+        items = [(k.replace("_", " "), v) for k, v in sorted(counts.items()) if k != "not_applicable"]
+        if len(items) == 1:
+            return items[0][0]
+        return ", ".join(f"{k} {v}" for k, v in items)
+
+    parts = [show(st.get("reuse_modes") or {}), show(st.get("admission_modes") or {})]
+    return "; ".join(p for p in parts if p) or "-"
+
+
+def _outcome_cell(oc: Dict[str, Any]) -> str:
+    ok, total = oc.get("completed", oc.get("ok", 0)), oc.get("total", 0)
+    problems = [f"{n} {k}" for k, n in (oc.get("counts") or {}).items() if k != "OK" and n]
+    sub = f'<span class="sub warn">{_esc(", ".join(problems))}</span>' if problems else ""
+    return f'<td class="num">{ok}/{total}{sub}</td>'
+
+
+def _sample_note(samples: Sequence[Dict[str, Any]], unit: str, attempts: Sequence[int] = ()) -> str:
+    """One run-level note standing in for the same sample-size warning on every row."""
+    small = [s["n"] for s in samples if 0 < s.get("n", 0) < MIN_N_P95]
+    if not small:
+        return ""
+    lo, hi = min(small), max(small)
+    span = _plural(lo, unit) if lo == hi else f"{lo} to {hi} {unit}s"
+    if len(small) == len(samples):
+        scope = "Every row covers"
     else:
-        cls = "bad"
-    return f'<span class="pill {cls}">{txt}</span>'
+        scope = f"{len(small)} of {len(samples)} rows {'covers' if len(small) == 1 else 'cover'}"
+    if attempts:
+        a_lo, a_hi = min(attempts), max(attempts)
+        span += ", with " + (_plural(a_lo, "attempt") if a_lo == a_hi else f"{a_lo} to {a_hi} attempts")
+    unstable = f" Medians from fewer than {MIN_N_SMALL_SAMPLE} are unstable." if lo < MIN_N_SMALL_SAMPLE else ""
+    return (
+        f'<p class="note"><strong>Small sample.</strong> {scope} {span}.{unstable} '
+        f"p95 is shown from {MIN_N_P95} {unit}s and p99 from {MIN_N_P99}.</p>"
+    )
+
+
+def _is_sample_warning(text: str) -> bool:
+    return "small sample (n=" in text
 
 
 def _render_admission_blocks_html(ap: Dict[str, Any]) -> List[str]:
     parts: List[str] = []
+    window = (
+        "Uncorrelated: read from client log windows, not matched one to one with HTTP requests. Milliseconds."
+    )
     sections = [
         (
-            "Correlated Client Admission Phases (ms)",
-            "Per-request correlated admission timing breakdown.",
+            "Client admission phases",
+            "Correlated to individual requests. Milliseconds.",
             ap.get("client_ms") or {},
         ),
         (
-            "Correlated Node Timing Echo Phases (ms)",
-            "Per-request correlated node-side timing breakdown.",
+            "Node timing echo",
+            "Node-side phases, correlated to individual requests. Milliseconds.",
             ap.get("node_echo_ms") or {},
         ),
-        (
-            "Client Log-Window Admission Observations (ms, Uncorrelated)",
-            "Observed from client log windows; NOT 1:1 correlated to individual HTTP requests.",
-            ap.get("uncorrelated_window_client_ms") or {},
-        ),
-        (
-            "Node Timing Echo Log-Window Observations (ms, Uncorrelated)",
-            "Observed from client log windows; NOT 1:1 correlated to individual HTTP requests.",
-            ap.get("uncorrelated_window_node_echo_ms") or {},
-        ),
+        ("Client admission, log windows", window, ap.get("uncorrelated_window_client_ms") or {}),
+        ("Node timing echo, log windows", window, ap.get("uncorrelated_window_node_echo_ms") or {}),
     ]
     for title, desc, block in sections:
         if not block:
@@ -1605,470 +1758,691 @@ def _render_admission_blocks_html(ap: Dict[str, Any]) -> List[str]:
         rows = []
         for kind, metrics in block.items():
             for k, v in metrics.items():
-                p95_s = _fmt_num(v["p95"], "ms", 1) if v.get("p95_supported") else "-"
-                p99_s = _fmt_num(v["p99"], "ms", 1) if v.get("p99_supported") else "-"
                 rows.append(
-                    f'<tr><td class="mono">{html.escape(kind)}</td>'
-                    f'<td class="mono">{html.escape(k)}</td>'
-                    f'<td class="num">{v["n"]}</td>'
-                    f'<td class="num">{html.escape(_fmt_num(v["p50"], "ms", 1))}</td>'
-                    f'<td class="num">{html.escape(p95_s)}</td>'
-                    f'<td class="num">{html.escape(p99_s)}</td></tr>'
+                    f'<tr><th>{_esc(kind.replace("_", " "))}</th><td class="code">{_esc(k)}</td>'
+                    + _td(v["n"])
+                    + _td(_fmt_num(v["p50"], "", 1))
+                    + _td(_fmt_num(v["p95"], "", 1) if v.get("p95_supported") else "-")
+                    + _td(_fmt_num(v["p99"], "", 1) if v.get("p99_supported") else "-")
+                    + "</tr>"
                 )
-        parts.append(
-            f'<section class="card"><h2>{html.escape(title)}</h2>'
-            f'<p class="desc">{html.escape(desc)}</p>'
-            '<table><thead><tr><th>Path</th><th>Phase</th><th class="num">n</th>'
-            '<th class="num">p50</th><th class="num">p95 (n&ge;20)</th><th class="num">p99 (n&ge;100)</th></tr></thead>'
-            f'<tbody>{"".join(rows)}</tbody></table></section>'
+        head = (
+            '<tr><th>Path</th><th>Phase</th><th class="num">n</th><th class="num">Median</th>'
+            '<th class="num">p95 (n&ge;20)</th><th class="num">p99 (n&ge;100)</th></tr>'
         )
+        parts.append(_section(title, desc, _table(head, f'<tbody>{"".join(rows)}</tbody>')))
     return parts
+
+
+def _render_paired_html(rows: Sequence[Tuple[str, Dict[str, Any], Optional[float], str]]) -> str:
+    """Rows are (context, pair, median_diff_ms, claim)."""
+    body = []
+    for context, pd, diff_ms, claim in rows:
+        name = f'{_arm_label(pd["arm_a"])} minus {_arm_label(pd["arm_b"])}'
+        mode = pd.get("mode_filter_a")
+        sub = context or (f'{mode.replace("_", " ")} only' if mode else "")
+        confs = ", ".join(pd.get("confounders") or []) or "none"
+        claim_html = f'<td class="code">{_esc(claim)}</td>' if claim else ""
+        body.append(
+            f'<tr><th>{_esc(name)}<span class="sub">{_esc(sub)}</span></th>'
+            + _td(_fmt_signed_ms(diff_ms))
+            + _td(pd["n_pairs"])
+            + claim_html
+            + f'<td class="code">{_esc(confs)}</td></tr>'
+        )
+    claim_th = "<th>Claim status</th>" if any(r[3] for r in rows) else ""
+    head = (
+        '<tr><th>Comparison</th><th class="num">Median difference</th><th class="num">Pairs</th>'
+        f"{claim_th}<th>Confounders</th></tr>"
+    )
+    return _section(
+        "Paired differences",
+        "Matched by block, repeat and call. Unpaired attempts are never subtracted.",
+        _table(head, f'<tbody>{"".join(body)}</tbody>'),
+    )
+
+
+def _goodput(st: Dict[str, Any]) -> Optional[float]:
+    return (st.get("down_mbps_fleet") or st.get("up_mbps_fleet") or {}).get("p50")
+
+
+def _dataplane_strip(summary: Dict[str, Any], arms: Sequence[str]) -> str:
+    """Latency, throughput and reliability at a glance."""
+    workloads = summary.get("workloads") or {}
+    totals = {a: summary["funnel"][a]["scored_attempts"] for a in arms}
+    lat_keys = [k for k in ("fresh_10k", "keepalive_10k_first", "keepalive_10k_reuse") if k in workloads]
+    dl_keys = [k for k in ("dl_10m", "dl_1m", "dl_100k") if k in workloads]
+    ul_keys = [k for k in ("ul_1m", "ul_450k") if k in workloads]
+    cells = []
+
+    def median_time(st: Dict[str, Any]) -> str:
+        return _fmt_ms(st["latency_s_fleet"].get("p50"))
+
+    def median_rate(st: Dict[str, Any]) -> str:
+        return _fmt_num(_goodput(st), "Mbit/s", 1)
+
+    def done(oc: Dict[str, Any]) -> str:
+        return f'{oc.get("completed", 0)}/{oc.get("total", 0)}'
+
+    if len(arms) == 1:
+        arm = arms[0]
+        names = {
+            "fresh_10k": "New connection",
+            "keepalive_10k_first": "Keep-alive, first call",
+            "keepalive_10k_reuse": "Keep-alive, reused",
+            "fanout_4x100k": "4 parallel 100 KB",
+        }
+
+        def wl_rows(keys: Sequence[str], fmt: Any) -> List[Tuple[str, str, str, str]]:
+            return [
+                (names.get(k, workloads[k]["title"]), fmt(workloads[k]["arms"][arm]), "", _arm_cls(arm))
+                for k in keys
+                if arm in workloads[k]["arms"]
+            ]
+
+        fan = ["fanout_4x100k"] if "fanout_4x100k" in workloads else []
+        lat_rows = wl_rows(lat_keys, median_time)
+        thr_rows = wl_rows(dl_keys[:1] + ul_keys[:1] + fan, median_rate)
+        if lat_rows:
+            cells.append(("Latency", "Median time for a 10 KB request", lat_rows))
+        if thr_rows:
+            cells.append(("Throughput", "Median payload rate, setup time included", thr_rows))
+        q = summary.get("quality") or {}
+        cells.append((
+            "Reliability",
+            "Scored attempts and download checks",
+            [
+                ("Completed", done(totals[arm]), "", _arm_cls(arm)),
+                ("Content hash verified", str(q.get("content_verified", 0)), "", ""),
+                ("Length checked only", str(q.get("length_only", 0)), "", ""),
+            ],
+        ))
+        return _strip(cells)
+
+    def arm_rows(key: str, fmt: Any) -> List[Tuple[str, str, str, str]]:
+        found = [(a, workloads[key]["arms"][a]) for a in arms if a in workloads[key]["arms"]]
+        return [(_arm_label(a), fmt(st), done(st["outcomes"]), _arm_cls(a)) for a, st in found]
+
+    if lat_keys:
+        cells.append(("Latency", f'{workloads[lat_keys[0]]["title"]}, median', arm_rows(lat_keys[0], median_time)))
+    if dl_keys or ul_keys:
+        key = (dl_keys or ul_keys)[0]
+        cells.append(("Throughput", f'{workloads[key]["title"]}, median', arm_rows(key, median_rate)))
+    cells.append((
+        "Reliability",
+        "Scored attempts completed, all workloads",
+        [(_arm_label(a), done(totals[a]), "", _arm_cls(a)) for a in arms],
+    ))
+    return _strip(cells)
+
+
+def _workloads_section(workloads: Dict[str, Any], single_arm: bool) -> str:
+    """One table for every workload; repeated sample-size warnings become one note."""
+    stats = [st for w in workloads.values() for st in w["arms"].values()]
+    fleets = [st["latency_s_fleet"] for st in stats]
+    one_node = all(f["n"] <= 1 for f in fleets)
+    show_p95 = any(f.get("p95_supported") for f in fleets)
+    show_p99 = any(
+        st["latency_s_fleet"].get("p99_supported") or st["latency_s_pooled"].get("p99_supported") for st in stats
+    )
+    show_ttfb = any(st.get("ttfb_supported") for st in stats)
+    show_ret = any((st.get("retries") or {}).get("supported") for st in stats)
+    bodies = []
+    for wl in workloads.values():
+        trs = []
+        for i, (arm, st) in enumerate(wl["arms"].items()):
+            fl, pl = st["latency_s_fleet"], st["latency_s_pooled"]
+            tds = []
+            if i == 0:
+                tds.append(
+                    f'<th rowspan="{len(wl["arms"])}">{_esc(wl["title"])}'
+                    f'<span class="sub">{_esc(wl["description"])}</span></th>'
+                )
+            warn_html = "".join(
+                f'<span class="sub warn">{_esc(w)}</span>'
+                for w in st.get("warnings") or []
+                if not _is_sample_warning(w)
+            )
+            if not single_arm:
+                tds.append(f'<td class="key">{_esc(_arm_label(arm))}</td>')
+            tds.append(_outcome_cell(st["outcomes"]))
+            if not one_node:
+                tds.append(_td(fl["n"]))
+            tds.append(_td(_fmt_ms(fl.get("p50")), cls="num key"))
+            if show_p95:
+                tds.append(_td(_fmt_ms(fl["p95"]) if fl.get("p95_supported") else "-"))
+            if show_p99:
+                if fl.get("p99_supported"):
+                    tds.append(_td(_fmt_ms(fl["p99"])))
+                elif pl.get("p99_supported"):
+                    tds.append(_td(_fmt_ms(pl["p99"]), "pooled attempts"))
+                else:
+                    tds.append(_td("-"))
+            tds.append(_td(_fmt_ms_range(pl if one_node else fl)))
+            if show_ttfb:
+                tds.append(_td(_fmt_ms((st.get("ttfb_s_fleet") or {}).get("p50"))))
+            tds.append(_td(_fmt_num(_goodput(st), "Mbit/s", 1)))
+            if show_ret:
+                tds.append(_td(_fmt_retries_short(st.get("retries") or {})))
+            tds.append(f'<td><span class="sub">{_esc(_fmt_modes(st))}</span>{warn_html}</td>')
+            trs.append(f'<tr class="{_arm_cls(arm)}">{"".join(tds)}</tr>')
+        bodies.append(f'<tbody>{"".join(trs)}</tbody>')
+    head = (
+        "<tr><th>Workload</th>"
+        + ("" if single_arm else "<th>Arm</th>")
+        + '<th class="num">Completed</th>'
+        + ("" if one_node else '<th class="num">Nodes</th>')
+        + '<th class="num">Median</th>'
+        + ('<th class="num">p95</th>' if show_p95 else "")
+        + ('<th class="num">p99</th>' if show_p99 else "")
+        + f'<th class="num">{"Attempt range" if one_node else "Node range"}</th>'
+        + ('<th class="num">First byte</th>' if show_ttfb else "")
+        + '<th class="num">Goodput</th>'
+        + ('<th class="num">Retries</th>' if show_ret else "")
+        + "<th>Connection</th></tr>"
+    )
+
+    def grouped(pairs: Sequence[Tuple[str, str]]) -> str:
+        groups: Dict[str, List[str]] = {}
+        for val, title in pairs:
+            groups.setdefault(val, []).append(title)
+        if len(groups) == 1:
+            return f"{next(iter(groups))} for every workload"
+        usual = max(groups, key=lambda val: len(groups[val]))
+        rest = "; ".join(f'{val} for {", ".join(titles)}' for val, titles in groups.items() if val != usual)
+        return f"{usual}, except {rest}"
+
+    timing = grouped([(w["timing_label"], w["title"]) for w in workloads.values()])
+    schedule = grouped([
+        ((w.get("schedule") or {}).get("schedule", "unverified"), w["title"]) for w in workloads.values()
+    ])
+    labels = list(dict.fromkeys(w["throughput_label"] for w in workloads.values() if w.get("throughput_label")))
+    how = [f"Timing: {timing}.", f"Schedule: {schedule}."]
+    if labels:
+        how.append(f'Rates: {"; ".join(labels)}.')
+    return _section(
+        "Workloads",
+        "Medians count completed attempts only. "
+        + ("" if one_node else "Each node's median is taken first, then the median across nodes. ")
+        + "Failures stay in the completed count and never enter a time.",
+        _sample_note(fleets, "node", [st["latency_s_pooled"]["n"] for st in stats] if one_node else ()),
+        _table(head, "".join(bodies)),
+        "".join(f'<p class="note">{_esc(line)}</p>' for line in how),
+    )
+
+
+def _run_accounting_section(funnel: Dict[str, Any], arms: Sequence[str]) -> str:
+    trs = []
+    for a in arms:
+        fn = funnel[a]
+        nd, sc = fn["nodes"], fn["scored_attempts"]
+        boot = nd["bootstrapped"] if nd["bootstrapped"] is not None else "n/a"
+        trs.append(
+            f'<tr class="{_arm_cls(a)}"><th class="key">{_esc(_arm_label(a))}'
+            f'<span class="sub">Tor client: {_esc(fn.get("tor_impl") or "unknown")}</span></th>'
+            + _td(nd["selected"], cls="num split")
+            + "".join(_td(v) for v in (boot, nd["attempted"], nd["completed"], nd["failed"]))
+            + _td(sc["scheduled"], cls="num split")
+            + "".join(_td(sc[k]) for k in ("attempted", "completed", "failed", "missing"))
+            + _td(_fmt_retries_short(fn["retries"]), cls="num split")
+            + "</tr>"
+        )
+    node_ths = "".join(f'<th class="num">{t}</th>' for t in ("Started", "Attempted", "Completed", "Failed"))
+    att_ths = "".join(f'<th class="num">{t}</th>' for t in ("Attempted", "Completed", "Failed", "Missing"))
+    head = (
+        '<tr class="groups"><th></th><th class="split" colspan="5">Nodes</th>'
+        '<th class="split" colspan="5">Scored attempts</th><th class="split"></th></tr>'
+        f'<tr><th>Arm</th><th class="num split">Selected</th>{node_ths}'
+        f'<th class="num split">Scheduled</th>{att_ths}<th class="num split">Client retries</th></tr>'
+    )
+    return _section(
+        "Run accounting",
+        "A node with any failed attempt counts as failed, even if other attempts completed.",
+        _table(head, f'<tbody>{"".join(trs)}</tbody>'),
+    )
+
+
+def _render_dataplane_html(summary: Dict[str, Any]) -> Tuple[str, List[str]]:
+    workloads = summary.get("workloads") or {}
+    funnel = summary.get("funnel") or {}
+    arms = list(funnel)
+    if not arms:
+        return "No scored requests in this run", []
+    parts = [_dataplane_strip(summary, arms)]
+    if workloads:
+        parts.append(_workloads_section(workloads, len(arms) == 1))
+    pair_rows = []
+    for wl in workloads.values():
+        for pd in (wl.get("paired_diffs_s") or {}).values():
+            p50 = pd["fleet_diff"]["p50"]
+            pair_rows.append((wl["title"], pd, None if p50 is None else p50 * 1000.0, ""))
+    if pair_rows:
+        parts.append(_render_paired_html(pair_rows))
+    parts.extend(_render_admission_blocks_html(summary.get("admission_phases") or {}))
+    parts.append(_run_accounting_section(funnel, arms))
+    if len(arms) == 1:
+        oc = funnel[arms[0]]["scored_attempts"]
+        title = f'{oc.get("completed", 0)} of {oc.get("total", 0)} {_arm_label(arms[0])} requests completed'
+    else:
+        title = f"{_join_names([_arm_label(a) for a in arms])}, side by side"
+    return title, parts
+
+
+def _render_phases_html(summary: Dict[str, Any]) -> Tuple[str, List[str]]:
+    iso = summary.get("protocol_isolation") or {}
+    arms = summary.get("arms") or {}
+    pdeltas = summary.get("paired_deltas_ms") or {}
+    sched = (summary.get("schedule") or {}).get("schedule", "unverified")
+    parts: List[str] = []
+
+    if arms:
+        cells = [(
+            "Latency",
+            "Median request time",
+            [
+                (_arm_label(a), _fmt_num(st["total_ms"].get("p50"), "ms", 1), "", _arm_cls(a))
+                for a, st in arms.items()
+            ],
+        )]
+        if pdeltas:
+            cells.append((
+                "Paired difference",
+                "Median over matched requests",
+                [
+                    (
+                        f'{_arm_label(pd["arm_a"])} minus {_arm_label(pd["arm_b"])}'
+                        + (" (ticket)" if pd.get("mode_filter_a") == "ticket_spend" else ""),
+                        _fmt_signed_ms(pd["diff_ms"]["p50"]),
+                        "",
+                        _arm_cls(pd["arm_a"]),
+                    )
+                    for pd in pdeltas.values()
+                ],
+            ))
+        cells.append((
+            "Reliability",
+            "Scored attempts completed",
+            [
+                (
+                    _arm_label(a),
+                    f'{st["outcomes"].get("completed", 0)}/{st["outcomes"].get("total", 0)}',
+                    "",
+                    _arm_cls(a),
+                )
+                for a, st in arms.items()
+            ],
+        ))
+        parts.append(_strip(cells))
+
+    iso_html = ""
+    if not iso.get("supported"):
+        reasons_s = "; ".join(iso.get("reasons") or ["insufficient controls"])
+        iso_html = (
+            f'<p class="note"><strong>Protocol isolation NOT supported:</strong> {_esc(reasons_s)}. '
+            "Differences here are end to end, not the cost of one layer.</p>"
+        )
+
+    show_p95 = any(st["total_ms"].get("p95_supported") for st in arms.values())
+    show_p99 = any(st["total_ms"].get("p99_supported") for st in arms.values())
+    show_ttfb = any(st.get("ttfb_supported") for st in arms.values())
+    show_ret = any((st.get("retries") or {}).get("supported") for st in arms.values())
+    shared: Dict[str, List[str]] = {}
+    trs = []
+    for arm, st in arms.items():
+        tm, fn = st["total_ms"], st["funnel"]
+        for w in st.get("warnings") or []:
+            if not _is_sample_warning(w):
+                shared.setdefault(w, []).append(_arm_label(arm))
+        rng = f'{tm["min"]:.0f} to {tm["max"]:.0f} ms' if tm["n"] else "-"
+        trs.append(
+            f'<tr class="{_arm_cls(arm)}"><th class="key">{_esc(_arm_label(arm))}'
+            f'<span class="sub">Tor client: {_esc(st.get("tor_impl") or "unknown")}</span></th>'
+            + _td(fn["selected"])
+            + _td(fn["attempted"])
+            + _outcome_cell(st["outcomes"])
+            + _td(_fmt_num(tm.get("p50"), "ms", 1), cls="num key")
+            + (_td(_fmt_num(tm["p95"], "ms", 1) if tm.get("p95_supported") else "-") if show_p95 else "")
+            + (_td(_fmt_num(tm["p99"], "ms", 1) if tm.get("p99_supported") else "-") if show_p99 else "")
+            + _td(rng)
+            + (_td(_fmt_num((st.get("ttfb_ms") or {}).get("p50"), "ms", 1)) if show_ttfb else "")
+            + (_td(_fmt_retries_short(st.get("retries") or {})) if show_ret else "")
+            + "</tr>"
+        )
+    warn_html = "".join(
+        f'<p class="note"><strong>{_esc(", ".join(names))}:</strong> {_esc(w)}.</p>' for w, names in shared.items()
+    )
+    head = (
+        '<tr><th>Arm</th><th class="num">Selected</th><th class="num">Attempted</th>'
+        '<th class="num">Completed</th><th class="num">Median</th>'
+        + ('<th class="num">p95</th>' if show_p95 else "")
+        + ('<th class="num">p99</th>' if show_p99 else "")
+        + '<th class="num">Range</th>'
+        + ('<th class="num">First byte</th>' if show_ttfb else "")
+        + ('<th class="num">Retries</th>' if show_ret else "")
+        + "</tr>"
+    )
+    parts.append(_section(
+        "Phase Isolation Comparison" if iso.get("supported") else "End-to-end comparison",
+        f"Observed schedule: {sched}. Warm-up and start-up are excluded from scored times.",
+        iso_html,
+        _sample_note([st["total_ms"] for st in arms.values()], "request"),
+        warn_html,
+        _table(head, f'<tbody>{"".join(trs)}</tbody>'),
+    ))
+    if pdeltas:
+        parts.append(_render_paired_html(
+            [("", pd, pd["diff_ms"]["p50"], pd["claim_label"]) for pd in pdeltas.values()]
+        ))
+    parts.extend(_render_admission_blocks_html(summary.get("admission_phases") or {}))
+    if not arms:
+        return "No scored requests in this run", parts
+    return f"{_join_names([_arm_label(a) for a in arms])}, request by request", parts
+
+
+def _site_name(site: str) -> str:
+    return _SITE_NAMES.get(site) or site.replace("_", " ").capitalize()
+
+
+def _class_names(counts: Dict[str, int], with_counts: bool = False) -> str:
+    return ", ".join(_CLASS_NAMES.get(k, k) + (f" {v}" if with_counts else "") for k, v in counts.items())
+
+
+def _site_cell(rec: Optional[Dict[str, Any]], shared_basis: str) -> str:
+    if not rec or not rec.get("n"):
+        return '<td><span class="cnt">not tested</span></td>'
+    ok, n = rec["ok"], rec["n"]
+    rate = ok / n
+    pct = f"{round(rate * 100)}%"
+    if ok < n and pct == "100%":
+        pct = ">99%"
+    elif ok and pct == "0%":
+        pct = "<1%"
+    # The cell shows a short tag; its title spells out the anti-bot vs transport split.
+    anti = [(k, s) for k, s in (
+        ("captcha", "cap"), ("block", "blk"), ("challenge", "chal"), ("rate_limited", "rl")) if rec.get(k)]
+    trans = [(k, s) for k, s in (("timeout", "to"), ("error", "err"), ("other", "oth")) if rec.get(k)]
+    visible = {"to": "timeout", "oth": "other", "rl": "rate limited"}
+    tags = [f"{rec[k]} {visible.get(s, s)}" for k, s in anti + trans]
+    families = []
+    for name, group in (("anti-bot", anti), ("transport/err", trans)):
+        if group:
+            families.append(f"{name}: " + ", ".join(f"{rec[k]} {s}" for k, s in group))
+    if rec.get("count_mismatch"):
+        tags.append("count mismatch")
+        families.append("count_mismatch")
+    basis = str(rec.get("measurement_basis") or "unknown")
+    if basis != shared_basis:
+        tags.append(basis)
+    tone = "hi" if rate >= 0.95 else ("mid" if rate >= 0.70 else "lo")
+    title = f' title="{_esc("; ".join(families))}"' if families else ""
+    tag_html = f'<span class="tag">{_esc(", ".join(tags))}</span>' if tags else ""
+    return (
+        f'<td class="{tone}"{title}><span class="pct">{_esc(pct)}</span> '
+        f'<span class="cnt">{ok}/{n}</span>{tag_html}</td>'
+    )
+
+
+def _site_matrix(provs: Sequence[Dict[str, Any]], field: str) -> Tuple[str, str]:
+    """Return (basis sentence, table). The usual basis is stated once; only exceptions are tagged."""
+    by_basis: Dict[str, int] = defaultdict(int)
+    for p in provs:
+        for rec in (p.get(field) or {}).values():
+            if rec.get("n"):
+                by_basis[str(rec.get("measurement_basis") or "unknown")] += 1
+    shared = max(sorted(by_basis), key=lambda b: by_basis[b]) if by_basis else "unknown"
+    basis_s = f"Measurement basis: {shared}" + (" unless a cell says otherwise." if len(by_basis) > 1 else ".")
+    sites = sorted({s for p in provs for s in (p.get(field) or {})})
+    heads = []
+    for p in provs:
+        declared = _class_names((p.get("ip_classes") or {}).get("declared") or {}) or "class not declared"
+        heads.append(f'<th>{_esc(p["label"])}<span class="sub">{_esc(declared)}</span></th>')
+    body = "".join(
+        f"<tr><th>{_esc(_site_name(site))}</th>"
+        + "".join(_site_cell((p.get(field) or {}).get(site), shared) for p in provs)
+        + "</tr>"
+        for site in sites
+    )
+    return basis_s, _table(f'<tr><th>Site</th>{"".join(heads)}</tr>', f"<tbody>{body}</tbody>", "matrix")
+
+
+def _mean_site_rates(provs: Sequence[Dict[str, Any]]) -> Tuple[int, Dict[str, float]]:
+    """Mean per-site pass rate over sites every provider was tested on, so site mix cannot skew it."""
+    tested = [{s for s, r in p["site_access"].items() if r.get("n")} for p in provs]
+    common = set.intersection(*tested) if tested else set()
+    bases = {p["site_access"][s].get("measurement_basis") for p in provs for s in common}
+    if not common or len(bases) != 1:
+        return 0, {}
+    return len(common), {
+        p["label"]: sum(p["site_access"][s]["ok"] / p["site_access"][s]["n"] for s in common) / len(common)
+        for p in provs
+    }
+
+
+def _stability_words(stab: Dict[str, Any]) -> Tuple[str, str]:
+    stable, rotated = stab.get("stable", 0), stab.get("rotated", 0)
+    tested = stab.get("tested_nodes", stable + rotated)
+    notes = [f"{rotated} rotated"] if rotated else []
+    if stab.get("insufficient_checks"):
+        notes.append(f'{stab["insufficient_checks"]} under 2 checks')
+    if stab.get("untested"):
+        notes.append(f'{stab["untested"]} untested')
+    return (f"{stable}/{tested} stable" if tested else "not tested"), ", ".join(notes)
+
+
+def _providers_strip(
+    everyone: Sequence[Dict[str, Any]], provs: Sequence[Dict[str, Any]], n_meas: int, n_total: int
+) -> str:
+    with_sites = [p for p in everyone if p.get("site_access")]
+
+    def medians(group: str, metric: str) -> List[float]:
+        vals = [((p.get(group) or {}).get(metric) or {}).get("median") for p in provs]
+        return [v for v in vals if v is not None]
+
+    n_sites, rates = _mean_site_rates(with_sites)
+    site_rows: List[Tuple[str, str, str, str]] = []
+    site_note = "See the matrix below" if with_sites else "Not tested"
+    if rates:
+        site_note = f'Mean pass rate, same {_plural(n_sites, "site")}'
+        if len(rates) <= _MAX_STRIP_ROWS:
+            site_rows = [(label, f"{r * 100:.0f}%", "", "") for label, r in rates.items()]
+        else:
+            site_rows = [("Provider range", _fmt_span([r * 100 for r in rates.values()], "%", 0), "", "")]
+    stabs = [(p["label"], (p.get("reliability") or {}).get("exit_ip_stability") or {}) for p in provs]
+    if len(stabs) <= _MAX_STRIP_ROWS:
+        stab_rows = [(label, _stability_words(s)[0], "", "") for label, s in stabs]
+    else:
+        shares = [s["stable_node_rate"] * 100 for _, s in stabs if s.get("stable_node_rate") is not None]
+        stab_rows = [
+            ("Stable nodes", _fmt_span(shares, "%", 0), "", ""),
+            ("Providers tested", f"{len(shares)}/{len(stabs)}", "", ""),
+        ]
+    return _strip([
+        ("Coverage", "What this snapshot holds", [
+            ("Providers measured", f"{n_meas} of {n_total}", "", ""),
+            ("Exit nodes", str(sum(p.get("nodes_held", 0) for p in provs)), "", ""),
+            ("Sites tested", str(len({s for p in with_sites for s in p["site_access"]})), "", ""),
+        ]),
+        ("Speed", "Range of provider medians", [
+            ("Direct", _fmt_span(medians("speed_direct", "small_fetch_s"), "s"), "", ""),
+            ("ShadeNet warm", _fmt_span(medians("speed_shadenet", "tunnel_warm_s"), "s"), "", "shadenet"),
+            ("ShadeNet first", _fmt_span(medians("speed_shadenet", "tunnel_first_s"), "s", 1), "", "shadenet"),
+        ]),
+        ("Site access", site_note, site_rows),
+        ("Exit IP stability", "Same IP over 2 or more checks", stab_rows),
+    ])
+
+
+def _provider_row(p: Dict[str, Any]) -> str:
+    cost = p.get("cost_usd_per_ip_mo") or {}
+    if cost.get("min") is not None:
+        price = f"${cost['min']:.2f}"
+        if cost.get("min") != cost.get("max"):
+            price += f" to ${cost['max']:.2f}"
+    else:
+        price = str(cost.get("band") or "-").replace("-$", " to $")
+    classes = p.get("ip_classes") or {}
+    declared = classes.get("declared") or {}
+    inferred = _class_names(classes.get("inferred") or {}, True)
+
+    def speed(group: str, metric: str, unit: str, digits: int, cls: str = "num") -> str:
+        rec = (p.get(group) or {}).get(metric) or {}
+        n = rec.get("n_nodes")
+        return _td(_fmt_num(rec.get("median"), unit, digits), _plural(n, "node") if n else "", cls)
+
+    rel = p.get("reliability") or {}
+    checks = [
+        f'{r.get("ok", 0)}/{r["checks"]}<span class="sub">{_esc(basis)}</span>'
+        for basis, r in sorted((rel.get("by_basis") or {}).items())
+        if r.get("checks")
+    ]
+    stab, stab_sub = _stability_words(rel.get("exit_ip_stability") or {})
+    return (
+        f'<tr><th>{_esc(p["label"])}<span class="sub">{_plural(p.get("nodes_held", 0), "node")}</span></th>'
+        f'<td>{_esc(_class_names(declared, len(declared) > 1) or "-")}'
+        f'<span class="sub">{_esc("inferred: " + inferred if inferred else "not inferred")}</span></td>'
+        + _td(price)
+        + speed("speed_direct", "small_fetch_s", "s", 2, "num split")
+        + speed("speed_direct", "download_mbit", "Mbit/s", 1)
+        + speed("speed_shadenet", "tunnel_first_s", "s", 1, "num split")
+        + speed("speed_shadenet", "tunnel_warm_s", "s", 2, "num gold")
+        + f'<td class="num split">{"".join(checks) or "-"}</td>'
+        + _td(stab, stab_sub)
+        + "</tr>"
+    )
+
+
+def _render_providers_html(summary: Dict[str, Any]) -> Tuple[str, List[str]]:
+    snap = summary.get("snapshot") or {}
+    everyone = snap.get("providers") or []
+    provs = [p for p in everyone if p.get("measured") or p.get("nodes_held", 0)]
+    n_total = snap.get("provider_count", len(everyone))
+    n_meas = snap.get("measured_provider_count", sum(bool(p.get("measured")) for p in everyone))
+    title = f"{n_meas} of {n_total} exit providers measured"
+    if not everyone:
+        return title, []
+    parts = [_providers_strip(everyone, provs, n_meas, n_total)]
+
+    head = (
+        '<tr class="groups"><th colspan="3"></th><th class="split" colspan="2">Direct through proxy</th>'
+        '<th class="split" colspan="2">Through ShadeNet</th><th class="split" colspan="2">Reliability</th></tr>'
+        '<tr><th>Provider</th><th>Declared IP class</th><th class="num">Per IP, monthly</th>'
+        '<th class="num split">Small fetch</th><th class="num">Download</th>'
+        '<th class="num split">First request</th><th class="num">Warm request</th>'
+        '<th class="num split">Checks passed</th><th class="num">Exit IP</th></tr>'
+    )
+    hidden = len(everyone) - len(provs)
+    hidden_s = f' Not shown: {_plural(hidden, "listed provider")} with no nodes or measurements.' if hidden else ""
+    parts.append(_section(
+        "Providers",
+        "Medians across each provider's nodes. Direct and ShadeNet speeds are separate measurements. "
+        "The label under each check count is how it was measured; different labels are not comparable." + hidden_s,
+        _table(head, f'<tbody>{"".join(_provider_row(p) for p in provs)}</tbody>'),
+    ))
+
+    with_sites = [p for p in everyone if p.get("site_access")]
+    if with_sites:
+        basis_s, table = _site_matrix(with_sites, "site_access")
+        parts.append(_section(
+            "Site access",
+            f"Share of browser page loads that worked. {basis_s} "
+            "Failures: cap is a CAPTCHA, blk is a block page, err is a browser or transport error, other is unclassified.",
+            table,
+        ))
+    with_probes = [p for p in everyone if p.get("site_access_confounded")]
+    if with_probes:
+        basis_s, table = _site_matrix(with_probes, "site_access_confounded")
+        parts.append(_section(
+            "Diagnostic probes",
+            f"Confounded tests, kept out of the site access figures above. {basis_s}",
+            table,
+        ))
+
+    rel_rows = []
+    for p in everyone:
+        for basis, rec in sorted(((p.get("reliability") or {}).get("by_basis") or {}).items()):
+            cats = rec.get("failure_categories") or {}
+            cat_s = ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in sorted(cats.items()) if v > 0) or "none"
+            rel_rows.append(
+                f'<tr><th>{_esc(p["label"])}</th><td class="code">{_esc(basis)}</td>'
+                + _td(f'{rec.get("ok", 0)}/{rec.get("checks", 0)}')
+                + _td(rec.get("failed", 0))
+                + f"<td>{_esc(cat_s)}</td></tr>"
+            )
+    if rel_rows:
+        parts.append(_section(
+            "Reliability by Measurement Basis",
+            "Checks made in different ways are never combined.",
+            _table(
+                '<tr><th>Provider</th><th>Basis</th><th class="num">Passed</th>'
+                '<th class="num">Failed</th><th>Failure categories</th></tr>',
+                f'<tbody>{"".join(rel_rows)}</tbody>',
+            ),
+        ))
+    return title, parts
 
 
 def render_html_report(summary: Dict[str, Any]) -> str:
     suite = str(summary.get("suite") or "unknown")
     meta = summary.get("meta") or {}
-    body_parts: List[str] = [f'<div class="warn-box">{html.escape(n)}</div>' for n in _notices(summary)]
-
     if suite == "dataplane":
-        funnel = summary.get("funnel") or {}
-        if funnel:
-            f_rows = []
-            for arm, fn in funnel.items():
-                nd = fn["nodes"]
-                sc = fn["scored_attempts"]
-                boot_s = str(nd["bootstrapped"]) if nd["bootstrapped"] is not None else "n/a"
-                modes_s = ", ".join(
-                    f"{k}:{v}" for k, v in sorted((fn["modes"].get("reuse_modes") or {}).items())
-                )
-                adm_s = ", ".join(
-                    f"{k}:{v}" for k, v in sorted((fn["modes"].get("admission_modes") or {}).items())
-                )
-                f_rows.append(
-                    "<tr>"
-                    f"<td><strong>{html.escape(ARM_LABELS.get(arm, arm))}</strong></td>"
-                    f'<td class="mono">{html.escape(str(fn.get("tor_impl") or "unknown"))}</td>'
-                    f'<td class="num">{nd["selected"]} / {html.escape(boot_s)} / {nd["attempted"]} / {nd["completed"]} / {nd["failed"]}</td>'
-                    f'<td class="num">{sc["scheduled"]} / {sc["attempted"]} / {sc["completed"]} / {sc["failed"]} / {sc["missing"]}</td>'
-                    f'<td class="mono">{html.escape(_fmt_retries_short(fn["retries"]))}</td>'
-                    f'<td class="mono">{html.escape(modes_s or "-")}</td>'
-                    f'<td class="mono">{html.escape(adm_s or "-")}</td>'
-                    "</tr>"
-                )
-            body_parts.append(
-                '<section class="card"><h2>Run Funnel (Selected / Bootstrapped / Attempted / Completed / Failed)</h2>'
-                '<p class="desc">Non-OK outcomes, missing slots, and log-window OBSERVATION records are never folded into latencies.</p>'
-                '<table><thead><tr><th>Arm</th><th>Tor Impl</th>'
-                '<th class="num">Nodes (Sel/Boot/Att/OK/Fail)</th>'
-                '<th class="num">Scored Attempts (Sched/Att/OK/Fail/Miss)</th>'
-                '<th>Client Retries</th><th>Reuse Modes</th><th>Admission Modes</th></tr></thead>'
-                f'<tbody>{"".join(f_rows)}</tbody></table></section>'
-            )
-
-        for wl_key, wl in (summary.get("workloads") or {}).items():
-            rows_html = []
-            max_p50 = max(
-                (
-                    (st.get("latency_s_fleet") or {}).get("p50") or 0.0
-                    for st in (wl.get("arms") or {}).values()
-                ),
-                default=0.0,
-            )
-            show_ttfb = any(st.get("ttfb_supported") for st in (wl.get("arms") or {}).values())
-            show_p99 = any(
-                (st.get("latency_s_fleet") or {}).get("p99_supported")
-                or (st.get("latency_s_pooled") or {}).get("p99_supported")
-                for st in (wl.get("arms") or {}).values()
-            )
-            show_ret = any(
-                (st.get("retries") or {}).get("supported")
-                for st in (wl.get("arms") or {}).values()
-            )
-            wl_warnings: List[str] = []
-
-            for arm, st in (wl.get("arms") or {}).items():
-                fl = st["latency_s_fleet"]
-                p50 = fl.get("p50")
-                pct = int((p50 / max_p50) * 100) if (p50 and max_p50 > 0) else 0
-                mm = f"{_fmt_ms(fl['min'])} - {_fmt_ms(fl['max'])}" if fl["n"] else "-"
-                p95_s = _fmt_ms(fl["p95"]) if fl.get("p95_supported") else "-"
-                pl = st.get("latency_s_pooled") or {}
-                if fl.get("p99_supported"):
-                    p99_disp = _fmt_ms(fl["p99"])
-                elif pl.get("p99_supported"):
-                    p99_disp = _fmt_ms(pl["p99"]) + " (pooled)"
-                else:
-                    p99_disp = "-"
-                p99_cell = (
-                    f'<td class="num">{html.escape(p99_disp)}</td>'
-                    if show_p99
-                    else ""
-                )
-                ttfb_cell = ""
-                if show_ttfb:
-                    t_p50 = (st.get("ttfb_s_fleet") or {}).get("p50") if st.get("ttfb_supported") else None
-                    ttfb_cell = f'<td class="num">{html.escape(_fmt_ms(t_p50))}</td>'
-                rate_cell = ""
-                if wl["kind"] in ("dl", "fanout"):
-                    rate = (st.get("down_mbps_fleet") or {}).get("p50")
-                    rate_cell = f'<td class="num">{html.escape(_fmt_num(rate, "Mbit/s"))}</td>'
-                elif wl["kind"] == "ul":
-                    rate = (st.get("up_mbps_fleet") or {}).get("p50")
-                    rate_cell = f'<td class="num">{html.escape(_fmt_num(rate, "Mbit/s"))}</td>'
-                ret_cell = (
-                    f'<td class="mono">{html.escape(_fmt_retries_short(st.get("retries") or {}))}</td>'
-                    if show_ret
-                    else ""
-                )
-                rmodes = ", ".join(f"{k}:{v}" for k, v in sorted((st.get("reuse_modes") or {}).items()))
-                amodes = ", ".join(f"{k}:{v}" for k, v in sorted((st.get("admission_modes") or {}).items()))
-                mode_cell = f"reuse=[{rmodes or '-'}] adm=[{amodes or '-'}]"
-                for w in st.get("warnings") or []:
-                    wl_warnings.append(f"{arm}: {w}")
-
-                rows_html.append(
-                    "<tr>"
-                    f"<td><strong>{html.escape(ARM_LABELS.get(arm, arm))}</strong></td>"
-                    f"<td>{_pill_for_outcome(st['outcomes'])}</td>"
-                    f'<td class="num">{fl["n"]}</td>'
-                    f'<td class="num">{html.escape(_fmt_ms(p50))}</td>'
-                    f'<td class="num">{html.escape(p95_s)}</td>'
-                    f"{p99_cell}"
-                    f'<td class="num">{html.escape(mm)}</td>'
-                    f"{ttfb_cell}"
-                    f"{rate_cell}"
-                    f"{ret_cell}"
-                    f'<td><div class="bar-track"><div class="bar-fill" style="width:{pct}%"></div></div></td>'
-                    f'<td class="mono">{html.escape(mode_cell)}</td>'
-                    "</tr>"
-                )
-
-            p99_th = '<th class="num">Fleet p99</th>' if show_p99 else ""
-            ttfb_th = '<th class="num">TTFB p50</th>' if show_ttfb else ""
-            extra_th = ""
-            if wl["kind"] == "dl":
-                extra_th = '<th class="num">DL Goodput p50</th>'
-            elif wl["kind"] == "ul":
-                extra_th = '<th class="num">UL Goodput p50</th>'
-            elif wl["kind"] == "fanout":
-                extra_th = '<th class="num">Agg Goodput p50</th>'
-            ret_th = "<th>Retries</th>" if show_ret else ""
-            warn_html = (
-                f'<div class="warn-box"><strong>Warnings:</strong> {html.escape(" | ".join(wl_warnings))}</div>'
-                if wl_warnings
-                else ""
-            )
-
-            pdiff_html = ""
-            pdiffs = wl.get("paired_diffs_s") or {}
-            if pdiffs:
-                pd_rows = []
-                for pk, pd in pdiffs.items():
-                    fd = pd["fleet_diff"]
-                    p50_ms = fd["p50"] * 1000.0 if fd["p50"] is not None else None
-                    confs = ", ".join(pd.get("confounders") or []) or "-"
-                    pd_rows.append(
-                        f'<tr><td class="mono">{html.escape(pk)}</td>'
-                        f'<td class="num">{pd["n_pairs"]}</td>'
-                        f'<td class="num">{pd["n_nodes_paired"]}</td>'
-                        f'<td class="num">{html.escape(_fmt_signed_ms(p50_ms))}</td>'
-                        f'<td class="mono">{html.escape(confs)}</td></tr>'
-                    )
-                pdiff_html = (
-                    '<h3>Paired Differences by (block, repeat)</h3>'
-                    '<table><thead><tr><th>Comparison</th><th class="num">n pairs</th>'
-                    '<th class="num">n nodes</th><th class="num">Fleet p50 diff</th>'
-                    f'<th>Confounders</th></tr></thead><tbody>{"".join(pd_rows)}</tbody></table>'
-                )
-
-            wl_sched = (wl.get("schedule") or {}).get("schedule", "unverified")
-            tp_note = f" | throughput={wl['throughput_label']}" if wl.get("throughput_label") else ""
-            body_parts.append(
-                f'<section class="card"><h2>{html.escape(wl["title"])}</h2>'
-                f'<p class="desc">{html.escape(wl["description"])} '
-                f'(timing={html.escape(wl["timing_label"])}{html.escape(tp_note)} | schedule={html.escape(wl_sched)})</p>'
-                f"{warn_html}"
-                f'<table><thead><tr><th>Arm</th><th>Outcomes</th><th class="num">n nodes</th>'
-                f'<th class="num">Fleet p50</th><th class="num">Fleet p95 (n&ge;20)</th>{p99_th}'
-                f'<th class="num">Min - Max</th>{ttfb_th}{extra_th}{ret_th}'
-                f'<th>Relative</th><th>Modes (Reuse / Admission)</th></tr></thead>'
-                f'<tbody>{"".join(rows_html)}</tbody></table>{pdiff_html}</section>'
-            )
-
-        body_parts.extend(_render_admission_blocks_html(summary.get("admission_phases") or {}))
-
+        title, parts = _render_dataplane_html(summary)
     elif suite == "phases":
-        iso = summary.get("protocol_isolation") or {}
-        sched = (summary.get("schedule") or {}).get("schedule", "unverified")
-        if not iso.get("supported"):
-            reasons_s = "; ".join(iso.get("reasons") or ["insufficient controls"])
-            body_parts.append(
-                f'<div class="warn-box"><strong>Protocol isolation NOT supported:</strong> '
-                f"{html.escape(reasons_s)}. Comparisons below are end-to-end paired arm differences only.</div>"
-            )
-
-        rows_html = []
-        max_p50 = max(
-            (((st.get("total_ms") or {}).get("p50") or 0.0) for st in (summary.get("arms") or {}).values()),
-            default=0.0,
-        )
-        show_ttfb = any(st.get("ttfb_supported") for st in (summary.get("arms") or {}).values())
-        show_p99 = any(
-            (st.get("total_ms") or {}).get("p99_supported")
-            for st in (summary.get("arms") or {}).values()
-        )
-        show_ret = any(
-            (st.get("retries") or {}).get("supported")
-            for st in (summary.get("arms") or {}).values()
-        )
-        phase_warnings: List[str] = []
-
-        for arm, st in (summary.get("arms") or {}).items():
-            tm = st["total_ms"]
-            fn = st["funnel"]
-            p50 = tm.get("p50")
-            pct = int((p50 / max_p50) * 100) if (p50 and max_p50 > 0) else 0
-            mm = f"{tm['min']:.0f} - {tm['max']:.0f} ms" if tm["n"] else "-"
-            p95_s = _fmt_num(tm["p95"], "ms", 1) if tm.get("p95_supported") else "-"
-            p99_cell = (
-                f'<td class="num">{html.escape(_fmt_num(tm["p99"], "ms", 1) if tm.get("p99_supported") else "-")}</td>'
-                if show_p99
-                else ""
-            )
-            ttfb_cell = (
-                f'<td class="num">{html.escape(_fmt_num((st.get("ttfb_ms") or {}).get("p50"), "ms", 1) if st.get("ttfb_supported") else "-")}</td>'
-                if show_ttfb
-                else ""
-            )
-            ret_cell = (
-                f'<td class="mono">{html.escape(_fmt_retries_short(st.get("retries") or {}))}</td>'
-                if show_ret
-                else ""
-            )
-            funnel_s = f"{fn['selected']}/{fn['attempted']}/{fn['completed']}/{fn['failed']}/{fn['missing']}"
-            for w in st.get("warnings") or []:
-                phase_warnings.append(f"{arm}: {w}")
-            rows_html.append(
-                "<tr>"
-                f"<td><strong>{html.escape(ARM_LABELS.get(arm, arm))}</strong></td>"
-                f'<td class="mono">{html.escape(str(st.get("tor_impl") or "unknown"))}</td>'
-                f'<td class="num">{html.escape(funnel_s)}</td>'
-                f"<td>{_pill_for_outcome(st['outcomes'])}</td>"
-                f'<td class="num">{html.escape(_fmt_num(p50, "ms", 1))}</td>'
-                f'<td class="num">{html.escape(p95_s)}</td>'
-                f"{p99_cell}"
-                f'<td class="num">{html.escape(mm)}</td>'
-                f"{ttfb_cell}"
-                f"{ret_cell}"
-                f'<td><div class="bar-track"><div class="bar-fill" style="width:{pct}%"></div></div></td>'
-                "</tr>"
-            )
-
-        p99_th = '<th class="num">p99 (n&ge;100)</th>' if show_p99 else ""
-        ttfb_th = '<th class="num">TTFB p50</th>' if show_ttfb else ""
-        ret_th = "<th>Retries</th>" if show_ret else ""
-        warn_html = (
-            f'<div class="warn-box"><strong>Warnings:</strong> {html.escape(" | ".join(phase_warnings))}</div>'
-            if phase_warnings
-            else ""
-        )
-        section_title = (
-            "Phase Isolation Comparison"
-            if iso.get("supported")
-            else "Arm Latency Comparison (End-to-End, Protocol Isolation Unverified)"
-        )
-        body_parts.append(
-            f'<section class="card"><h2>{html.escape(section_title)}</h2>'
-            f'<p class="desc">Observed schedule: {html.escape(sched)}. Warm-up and bootstrap events are excluded from scored totals.</p>'
-            f"{warn_html}"
-            '<table><thead><tr><th>Arm</th><th>Tor Impl</th>'
-            '<th class="num">Sel/Att/OK/Fail/Ms</th><th>Outcomes</th>'
-            f'<th class="num">p50</th><th class="num">p95 (n&ge;20)</th>{p99_th}'
-            f'<th class="num">Min - Max</th>{ttfb_th}{ret_th}<th>Relative</th></tr></thead>'
-            f'<tbody>{"".join(rows_html)}</tbody></table></section>'
-        )
-
-        pdeltas = summary.get("paired_deltas_ms") or {}
-        if pdeltas:
-            d_rows = []
-            for k, pd in pdeltas.items():
-                dm = pd["diff_ms"]
-                confs = ", ".join(pd.get("confounders") or []) or "none"
-                d_rows.append(
-                    f'<tr><td class="mono">{html.escape(k)}</td>'
-                    f'<td class="num">{pd["n_pairs"]}</td>'
-                    f'<td class="num">{html.escape(_fmt_signed_ms(dm["p50"]))}</td>'
-                    f'<td class="mono">{html.escape(pd["claim_label"])}</td>'
-                    f'<td class="mono">{html.escape(confs)}</td></tr>'
-                )
-            body_parts.append(
-                '<section class="card"><h2>Paired Arm Differences by (block, repeat)</h2>'
-                '<p class="desc">Computed strictly over matched (block, repeat, call_index) OK pairs; unpaired attempts are never subtracted.</p>'
-                '<table><thead><tr><th>Comparison</th><th class="num">n pairs</th>'
-                '<th class="num">Paired p50 Diff</th><th>Claim Status</th><th>Confounders</th></tr></thead>'
-                f'<tbody>{"".join(d_rows)}</tbody></table></section>'
-            )
-
-        body_parts.extend(_render_admission_blocks_html(summary.get("admission_phases") or {}))
-
+        title, parts = _render_phases_html(summary)
     elif suite == "providers":
+        title, parts = _render_providers_html(summary)
+    else:
+        title, parts = f"{suite} run", []
+
+    notices = list(_notices(summary))
+    alerts = "".join(f'<p class="alert">{_esc(n)}</p>' for n in notices if n.startswith("WARNING"))
+    accounting = "".join(f'<p class="run">{_esc(n)}</p>' for n in notices if not n.startswith("WARNING"))
+
+    if suite == "providers":
         snap = summary.get("snapshot") or {}
-        rows_html = []
-        for p in snap.get("providers") or []:
-            if not p.get("measured") and p.get("nodes_held", 0) == 0:
-                continue
-            cost = p.get("cost_usd_per_ip_mo") or {}
-            if cost.get("min") is not None:
-                c_s = (
-                    f"${cost['min']:.2f}"
-                    if cost.get("min") == cost.get("max")
-                    else f"${cost['min']:.2f}-${cost['max']:.2f}"
-                )
-            elif cost.get("band"):
-                c_s = str(cost["band"])
-            else:
-                c_s = "-"
-            decl = ", ".join(f"{k} ({v})" for k, v in (p.get("ip_classes", {}).get("declared") or {}).items()) or "-"
-            infr = ", ".join(f"{k} ({v})" for k, v in (p.get("ip_classes", {}).get("inferred") or {}).items()) or "-"
-            sd = p.get("speed_direct") or {}
-            ss = p.get("speed_shadenet") or {}
-            rel = p.get("reliability") or {}
-            stab_s = _fmt_stability_short(rel.get("exit_ip_stability") or {})
-            rows_html.append(
-                "<tr>"
-                f"<td><strong>{html.escape(p['label'])}</strong></td>"
-                f'<td class="num">{p["nodes_held"]}</td>'
-                f"<td>{html.escape(decl)}</td>"
-                f"<td>{html.escape(infr)}</td>"
-                f'<td class="num">{html.escape(c_s)}</td>'
-                f'<td class="num">{html.escape(_fmt_num((sd.get("small_fetch_s") or {}).get("median"), "s"))}</td>'
-                f'<td class="num">{html.escape(_fmt_num((sd.get("download_mbit") or {}).get("median"), "Mbit/s", 1))}</td>'
-                f'<td class="num">{html.escape(_fmt_num((ss.get("tunnel_first_s") or {}).get("median"), "s", 1))}</td>'
-                f'<td class="num">{html.escape(_fmt_num((ss.get("tunnel_warm_s") or {}).get("median"), "s"))}</td>'
-                f'<td class="mono">{html.escape(_fmt_rel_summary_short(rel))}</td>'
-                f'<td class="mono">{html.escape(stab_s)}</td>'
-                "</tr>"
-            )
-        body_parts.append(
-            f'<section class="card"><h2>Exit Providers ({_snapshot_title(snap)})</h2>'
-            '<p class="desc">Direct-through-proxy speed, through-ShadeNet speed, and distinct reliability bases are kept strictly separate. Exit IP stability requires &ge;2 checks per node.</p>'
-            '<table><thead><tr><th>Provider</th><th class="num">Nodes</th><th>Declared IP</th><th>Inferred IP</th>'
-            '<th class="num">$/IP/mo</th><th class="num">Direct Fetch</th><th class="num">Direct DL</th>'
-            '<th class="num">ShadeNet 1st</th><th class="num">ShadeNet Warm</th>'
-            '<th>Reliability [Basis]</th><th>Exit IP Stability</th></tr></thead>'
-            f'<tbody>{"".join(rows_html)}</tbody></table></section>'
-        )
+        lede = f'{_snapshot_title(snap)}, taken {_fmt_when(snap.get("source_snapshot_at"))}.'
+    else:
+        target = f' against {meta["target"]}' if meta.get("target") else ""
+        lede = f'Run {_fmt_when(meta.get("created_at"))}{target}.'
 
-        # Reliability failure categories separated by measurement basis
-        rel_rows = []
-        for p in snap.get("providers") or []:
-            by_basis = (p.get("reliability") or {}).get("by_basis") or {}
-            for basis, rec in sorted(by_basis.items()):
-                cats = rec.get("failure_categories") or {}
-                cat_s = ", ".join(f"{k}:{v}" for k, v in sorted(cats.items()) if v > 0) or "none"
-                rel_rows.append(
-                    f'<tr><td><strong>{html.escape(p["label"])}</strong></td>'
-                    f'<td class="mono">{html.escape(basis)}</td>'
-                    f'<td class="num">{rec.get("ok", 0)}/{rec.get("checks", 0)}</td>'
-                    f'<td class="num">{rec.get("failed", 0)}</td>'
-                    f'<td class="mono">{html.escape(cat_s)}</td></tr>'
-                )
-        if rel_rows:
-            body_parts.append(
-                '<section class="card"><h2>Reliability by Measurement Basis &amp; Failure Category</h2>'
-                '<p class="desc">Providers measured on different bases are never combined.</p>'
-                '<table><thead><tr><th>Provider</th><th>Measurement Basis</th><th class="num">OK / Checks</th>'
-                '<th class="num">Failed</th><th>Failure Categories</th></tr></thead>'
-                f'<tbody>{"".join(rel_rows)}</tbody></table></section>'
-            )
-
-        # Site Access Matrix separating anti-bot blocks from transport/runtime errors
-        provs_with_sa = [p for p in (snap.get("providers") or []) if p.get("site_access")]
-        if provs_with_sa:
-            all_sites = sorted({s for p in provs_with_sa for s in (p.get("site_access") or {}).keys()})
-            hdr_cells = "".join(f'<th class="num">{html.escape(p["label"])}</th>' for p in provs_with_sa)
-            sa_rows = []
-            for site in all_sites:
-                cells = []
-                for p in provs_with_sa:
-                    rec = (p.get("site_access") or {}).get(site)
-                    if not rec or not rec.get("n"):
-                        cells.append('<td class="num">-</td>')
-                    else:
-                        ok_c = rec["ok"]
-                        n_c = rec["n"]
-                        pct = int(round((ok_c / n_c) * 100))
-                        ab_parts = []
-                        if rec.get("captcha"):
-                            ab_parts.append(f"{rec['captcha']} cap")
-                        if rec.get("block"):
-                            ab_parts.append(f"{rec['block']} blk")
-                        if rec.get("challenge"):
-                            ab_parts.append(f"{rec['challenge']} chal")
-                        if rec.get("rate_limited"):
-                            ab_parts.append(f"{rec['rate_limited']} rl")
-                        tr_parts = []
-                        if rec.get("timeout"):
-                            tr_parts.append(f"{rec['timeout']} to")
-                        if rec.get("error"):
-                            tr_parts.append(f"{rec['error']} err")
-                        if rec.get("other"):
-                            tr_parts.append(f"{rec['other']} oth")
-                        tags = []
-                        if ab_parts:
-                            tags.append("anti-bot: " + ", ".join(ab_parts))
-                        if tr_parts:
-                            tags.append("transport/err: " + ", ".join(tr_parts))
-                        if rec.get("count_mismatch"):
-                            tags.append("count_mismatch")
-                        extra_s = f" ({'; '.join(tags)})" if tags else ""
-                        basis_s = rec.get("measurement_basis") or "unknown"
-                        cells.append(
-                            f'<td class="num">{ok_c}/{n_c} {pct}%{html.escape(extra_s)}'
-                            f'<div class="mono">{html.escape(basis_s)}</div></td>'
-                        )
-                sa_rows.append(f'<tr><td class="mono">{html.escape(site)}</td>{"".join(cells)}</tr>')
-            body_parts.append(
-                '<section class="card"><h2>Site Access Matrix (Anti-Bot vs Transport/Runtime Separated)</h2>'
-                '<p class="desc">Fair browser loads only; confounded diagnostic probes (reddit_deep_link, google_repeated_query) are separated in providers.json.</p>'
-                f'<table><thead><tr><th>Site</th>{hdr_cells}</tr></thead><tbody>{"".join(sa_rows)}</tbody></table></section>'
-            )
+    version = [
+        f'shadebench {meta.get("shadebench_version", "-")}',
+        f'commit {str(meta.get("git_commit") or "dev")[:12]}',
+    ]
+    if meta.get("shadenet_version"):
+        version.append(f'client {meta["shadenet_version"]}')
+    version.append(f'created {_fmt_when(meta.get("created_at"))}')
 
     caveats = meta.get("caveats") or STANDARD_CAVEATS
-    cav_html = "".join(f"<li>{html.escape(str(c))}</li>" for c in caveats)
-    meta_chips = [
-        f"suite: {suite}",
-        f"created: {meta.get('created_at', '-')}",
-        f"shadebench: v{meta.get('shadebench_version', '-')} ({meta.get('git_commit') or 'dev'})",
-    ]
-    if meta.get("target"):
-        meta_chips.append(f"target: {meta['target']}")
-    if meta.get("shadenet_version"):
-        meta_chips.append(f"client: {meta['shadenet_version']}")
-    chips_html = "".join(f"<span>{html.escape(c)}</span>" for c in meta_chips)
-
+    cav_html = "".join(f"<li>{_esc(c)}</li>" for c in caveats)
     raw_file = "providers.json" if suite == "providers" else "events.jsonl"
+    files = "".join(f'<a href="{f}">{f}</a>' for f in (raw_file, "summary.json", "meta.json", "state.json"))
     return f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>shadebench report: {html.escape(suite)}</title>
+<meta name="theme-color" content="#07100c">
+<title>{_esc(title)} · shadebench</title>
 <style>{_HTML_CSS}</style>
 </head>
 <body>
-<div class="wrap">
-  <header>
-    <h1>shadebench: {html.escape(suite)}</h1>
-    <div class="meta">{chips_html}</div>
-  </header>
-  {"".join(body_parts)}
-  <section class="card">
-    <h2>Methodology Caveats &amp; Non-Goals</h2>
+<main class="page">
+  <p class="kicker">shadebench / {_esc(suite)}</p>
+  <h1>{_esc(title)}</h1>
+  <p class="lede">{_esc(lede)}</p>
+  {alerts}
+  {"".join(parts)}
+  <section class="block">
+    <h2>Limits</h2>
     <ul class="caveats">{cav_html}</ul>
   </section>
-  <footer>Generated deterministically from saved meta.json + raw run data. Raw files: meta.json, {raw_file}, summary.json.</footer>
-</div>
+  <section class="block">
+    <h2>Raw data</h2>
+    <p class="files">{files}</p>
+    {accounting}
+    <p class="run">{_esc(", ".join(version))}.</p>
+  </section>
+</main>
 </body>
 </html>
 """
