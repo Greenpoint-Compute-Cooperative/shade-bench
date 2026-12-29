@@ -1,4 +1,8 @@
-*.csv
-*.log
-report.html
 __pycache__/
+*.pyc
+runs/
+results.csv
+report.html
+*.egg-info/
+build/
+dist/

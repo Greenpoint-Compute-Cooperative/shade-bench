@@ -1,12 +1,12 @@
 {
-  "host": "deb.debian.org",
-  "path": "/debian/dists/stable/Release",
-  "payload_bytes": 10240,
-  "blocks": 20,
-  "requests_per_block": 5,
-  "spacing_s": 15,
-  "timeout_s": 90,
-  "ready_timeout_s": 300,
-  "shadenet_port": 8120,
-  "tor_port": 9350
+  "workloads": {
+    "fresh_10k": { "bytes": 10000, "repeats": 5, "timeout_s": 90 },
+    "keepalive_10k": { "bytes": 10000, "calls": 10, "timeout_s": 90 },
+    "dl_100k": { "bytes": 100000, "repeats": 2, "timeout_s": 90 },
+    "dl_1m": { "bytes": 1000000, "repeats": 2, "timeout_s": 90 },
+    "dl_10m": { "bytes": 10000000, "repeats": 2, "timeout_s": 120 },
+    "ul_450k": { "bytes": 450000, "repeats": 2, "timeout_s": 90 },
+    "ul_1m": { "bytes": 1000000, "repeats": 2, "timeout_s": 120 },
+    "fanout_4x100k": { "bytes": 100000, "concurrency": 4, "rounds": 2, "timeout_s": 90 }
+  }
 }
